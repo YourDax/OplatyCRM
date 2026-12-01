@@ -337,13 +337,13 @@ class BrowserCrm:
         })""")
         return tuple(block for roster in lists for block in feed_order_blocks(f"Внести заказ\n{roster}"))
 
-    def search(self, report, mappings):
+    def search(self, report, mappings, school_aliases=None):
         self.open_pipeline()
         headers = {}
         issues = []
         mapped = set()
         for school in report.schools:
-            school_code = payment_school_code(school.name)
+            school_code = payment_school_code(school.name, school_aliases)
             grades = {class_key(group.label) for group in school.classes} - {""}
             mapped.update(mappings[mapping_key(group.payments[0])]
                           for group in school.classes if group.payments
@@ -355,7 +355,7 @@ class BrowserCrm:
             for lead in self.pages("/api/v4/leads", "leads", query=school_code):
                 if not self.allowed(lead):
                     continue
-                code, grade = deal_key(lead["name"])
+                code, grade = deal_key(lead["name"], school_code)
                 if code == school_code and grade in grades:
                     headers[str(lead["id"])] = lead["name"]
         cards = []

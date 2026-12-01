@@ -25,12 +25,12 @@ class ClassProgress:
                 "SELECT source, school, class_name FROM processed_classes WHERE day = ?", (day.isoformat(),)
             ))
 
-    def set_marked(self, day, key, marked):
-        record = (day.isoformat(), *key)
+    def set_marked(self, day, keys, marked):
+        records = [(day.isoformat(), *key) for key in keys]
         with self.database() as database:
             if marked:
-                database.execute("INSERT OR IGNORE INTO processed_classes VALUES (?, ?, ?, ?)", record)
+                database.executemany("INSERT OR IGNORE INTO processed_classes VALUES (?, ?, ?, ?)", records)
             else:
-                database.execute(
-                    "DELETE FROM processed_classes WHERE (day, source, school, class_name) = (?, ?, ?, ?)", record
+                database.executemany(
+                    "DELETE FROM processed_classes WHERE (day, source, school, class_name) = (?, ?, ?, ?)", records
                 )

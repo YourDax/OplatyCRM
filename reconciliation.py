@@ -18,6 +18,7 @@ from payments import DailyReport, ImportErrorXlsx, Payment, TARIFFS, clean
 NOTE_COLUMNS = tuple(f"примечание {i}" for i in range(1, 6))
 DEAL_COLUMNS = ("id", "название сделки", "теги сделки")
 PREFIX = re.compile(r"^(?:автосделка\s*:\s*)?нг\b\s*", re.I)
+DEAL_BRANCH = re.compile(r"\s*[-–—]\s*(?:сп|до)\s*\d+$", re.I)
 DEBT = re.compile(r"^\s*долг\b[\s:.–—-]*", re.I)
 NUMBERED = re.compile(r"^\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-яё]))", re.I)
 NOTE_EVENT = re.compile(r"\b(?:оплат\w*|предоплат\w*|добавить|заменить|добавил\w*)\b")
@@ -47,8 +48,10 @@ def class_key(label: str) -> str:
     return ""
 
 
-def payment_school_code(label: str) -> str:
+def payment_school_code(label: str, aliases: dict[str, str] | None = None) -> str:
     text = normalize(label)
+    if aliases and (alias := normalize(aliases.get(text, ""))):
+        return alias
     match = re.fullmatch(
         r"(?:(?:г\.?\s*|город\s+)?москва\s*[,.:–—-]?\s*)?"
         r"(?:гбоу\s+)?школа\s*(?:№|no|n)?\s*(\d+)",
@@ -57,10 +60,13 @@ def payment_school_code(label: str) -> str:
     return match[1] if match else ""
 
 
-def deal_key(title: str) -> tuple[str, str]:
-    tail = PREFIX.sub("", title, count=1)
-    match = re.fullmatch(r"(.+?)\s+(\S+?)(?:\s*[-–—]\s*(?:сп|до)\s*\d+)?", tail, re.I)
-    return (normalize(match[2]), class_key(match[1])) if match else ("", "")
+def deal_key(title: str, school_code: str = "") -> tuple[str, str]:
+    tail = normalize(DEAL_BRANCH.sub("", PREFIX.sub("", title, count=1)))
+    if school_code:
+        grade, separator, rest = tail.rpartition(f" {school_code}")
+        return (school_code, class_key(grade)) if separator and not rest else ("", "")
+    grade, separator, code = tail.rpartition(" ")
+    return (code, class_key(grade)) if separator else ("", "")
 
 
 def roster_key(school: str, grade: str) -> str:
@@ -292,19 +298,27 @@ def read_crm(path: Path) -> CrmFile:
 
 
 def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None = None,
-              *, require_saved_mapping: bool = False) -> Reconciliation:
+              *, require_saved_mapping: bool = False, school_aliases: dict[str, str] | None = None) -> Reconciliation:
     mappings = mappings or {}
     by_id = {deal.deal_id: deal for deal in crm.deals}
-    by_class = defaultdict(list)
+    by_school = defaultdict(lambda: defaultdict(list))
     for deal in crm.deals:
         if deal.school_code and deal.class_code:
-            by_class[deal.school_code, deal.class_code].append(deal)
+            by_school[deal.school_code][deal.class_code].append(deal)
     rows = []
     for school in report.schools:
-        code = payment_school_code(school.name)
+        code = payment_school_code(school.name, school_aliases)
+        if school_aliases and school_aliases.get(normalize(school.name)) and code:
+            school_deals = defaultdict(list)
+            for deal in crm.deals:
+                _, grade = deal_key(deal.title, code)
+                if grade:
+                    school_deals[grade].append(deal)
+        else:
+            school_deals = by_school[code]
         for group in school.classes:
             grade = class_key(group.label)
-            possible = tuple(by_class[code, grade]) if code and grade else ()
+            possible = tuple(school_deals.get(grade, ())) if code and grade else ()
             for payment in group.payments:
                 mapped = mappings.get(mapping_key(payment))
                 if mapped in by_id:

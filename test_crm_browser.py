@@ -29,6 +29,7 @@ class FixtureCrm(BrowserCrm):
         self.feed = feed
         self.drafts = []
         self.navigated = []
+        self.school_queries = []
         self.page = self
         self.url = AMO_URL
 
@@ -38,6 +39,7 @@ class FixtureCrm(BrowserCrm):
 
     def pages(self, path, key, **params):
         if key == "leads":
+            self.school_queries.append(params.get("query"))
             yield from self.leads.values()
             return
         if key == "tasks":
@@ -104,6 +106,23 @@ class BrowserCrmTest(unittest.TestCase):
         snapshot = crm.search(self.report, {})
         self.assertEqual(["1"], [card.id for card in snapshot.cards])
         self.assertEqual("/leads/detail/1", crm.navigated[-1])
+
+    def test_school_alias_drives_search_and_reconciliation(self):
+        school = "Ногинск центр образования"
+        payment = Payment(school, "1", "б", "Иванов Иван", 1400, 1, "1")
+        report = DailyReport(self.report.day, (SchoolPayments(school, (ClassPayments("1б", (payment,)),)),), ())
+        crm = FixtureCrm([lead(1, "НГ 1б н_10-сп2"), lead(2, "НГ 1б н_100-сп2"),
+                          lead(3, "НГ 2б н_10-сп2"), lead(4, "НГ 1б центр 10-сп2")])
+        for alias, expected in (("Н_10", "1"), ("Центр 10", "4")):
+            with self.subTest(alias=alias):
+                aliases = {school.casefold(): alias}
+                snapshot = crm.search(report, {}, aliases)
+                self.assertEqual([expected], [card.id for card in snapshot.cards])
+                self.assertEqual(alias.casefold(), crm.school_queries[-1])
+                comparison = reconcile(report, snapshot.as_crm(), school_aliases=aliases)
+                self.assertEqual(expected, comparison.rows[0].deal.deal_id)
+        crm.search(self.report, {}, {self.payment.school.casefold(): "  "})
+        self.assertEqual("1101", crm.school_queries[-1])
 
     def test_duplicates_require_choice_and_saved_mapping_does_not_fall_back(self):
         crm = FixtureCrm([self.target, lead(2, "НГ 1б 1101-сп2")])

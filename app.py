@@ -21,7 +21,7 @@ from edit_dialogs import ListDialog, PaymentDialog
 from excel_report import save_report
 from payments import DailyReport, ImportErrorXlsx, TARIFFS, key as payment_key, read_payments
 from reconciliation import (
-    CONFIRMED_MATCHES, DEBT, ClassReconciliation, class_key, class_reconciliation, parse_people,
+    CONFIRMED_MATCHES, DEBT, ClassReconciliation, class_key, class_reconciliation, deal_key, parse_people,
     load_mappings, mapping_key, normalize, payment_school_code, pick_lists, reconcile, roster_key,
     save_mappings,
 )
@@ -71,10 +71,14 @@ class PaymentsApp:
         local_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         self.class_progress = ClassProgress(local_dir / "Oplati" / "class-progress.sqlite3")
         self.progress_keys = {}
+        self.school_progress_nodes = set()
         self.marked_classes = set()
         crm_dir = local_dir / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
         self.mapping_path = crm_dir / "crm-mappings.json"
         self.mappings = load_mappings(self.mapping_path)
+        self.school_alias_path = crm_dir / "school-aliases.json"
+        self.school_aliases = load_mappings(self.school_alias_path)
+        self.alias_school = None
         self.confirmed = {}
         self.saved: Path | None = None
         self.data = None
@@ -192,6 +196,9 @@ class PaymentsApp:
         self.schools.heading("processed", text="Готово", anchor="center")
         self.schools.column("processed", width=66, minwidth=66, stretch=False, anchor="center")
         self.schools.tag_configure("school", background=PALE, font=("Segoe UI Semibold", 10))
+        self.schools.tag_configure("processed_school", background="#AFE3B9", foreground="#155532",
+                                   font=("Segoe UI Semibold", 10))
+        self.schools.tag_configure("processed_class", background="#D8F3DE", foreground="#155532")
         self.schools.bind("<<TreeviewSelect>>", self.show_selection)
         self.schools.bind("<Button-1>", self.click_class_progress)
         self.schools.bind("<space>", lambda _event: self.toggle_class_progress(self.schools.focus()))
@@ -200,6 +207,13 @@ class PaymentsApp:
                  font=("Segoe UI Semibold", 14)).pack(anchor="w")
         tk.Label(right, textvariable=self.subheading, bg=WHITE, fg=MUTED,
                  font=("Segoe UI", 10)).pack(anchor="w", pady=(0, 8))
+        self.alias_frame = tk.Frame(right, bg=WHITE)
+        tk.Label(self.alias_frame, text="Сокращение в amoCRM", bg=WHITE, fg=NAVY).pack(side="left", padx=(0, 8))
+        self.school_alias = tk.StringVar()
+        alias_entry = ttk.Entry(self.alias_frame, textvariable=self.school_alias, width=20)
+        alias_entry.pack(side="left", padx=(0, 8))
+        alias_entry.bind("<Return>", lambda _event: self.save_school_alias())
+        ttk.Button(self.alias_frame, text="Сохранить", command=self.save_school_alias).pack(side="left")
         self.tabs = ttk.Notebook(right)
         self.tabs.pack(fill="both", expand=True)
         comparison_tab = ttk.Frame(self.tabs, padding=4)
@@ -436,24 +450,25 @@ class PaymentsApp:
             return
         report = self.report
         mappings = self.mappings.copy()
+        aliases = self.school_aliases.copy()
 
         def search():
             if reopen:
                 self.browser_crm.open()
             if report and report.count:
-                return self.browser_crm.search(report, mappings)
+                return self.browser_crm.search(report, mappings, aliases)
             self.browser_crm.open_pipeline()
             return CrmSnapshot(())
 
         def loaded(snapshot):
-            if self.report is not report:
+            if self.report is not report or self.school_aliases != aliases:
                 self.search_crm()
                 return
             self.accept_snapshot(snapshot, report)
             self.crm_label.set(f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}")
 
         def failed():
-            if self.report is not report and self.report and self.report.count:
+            if (self.report is not report or self.school_aliases != aliases) and self.report and self.report.count:
                 self.root.after_idle(self.search_crm)
 
         self.crm_job("Ищем сделки в Воронке (ФМ)…", search, loaded, on_error=failed, quiet=True)
@@ -479,7 +494,8 @@ class PaymentsApp:
         if self.report is None or self.crm is None or self.crm_report is not self.report:
             return None
         crm = replace(self.crm, deals=tuple(self.edited_deal(deal) for deal in self.crm.deals))
-        result = reconcile(self.report, crm, self.mappings, require_saved_mapping=True)
+        result = reconcile(self.report, crm, self.mappings, require_saved_mapping=True,
+                           school_aliases=self.school_aliases)
         rows = []
         for item in result.rows:
             person = self.confirmed.get(self.row_identity(item))
@@ -750,6 +766,7 @@ class PaymentsApp:
         saved = self.selection_key(old_selection[0]) if old_selection else None
         self.groups.clear()
         self.progress_keys.clear()
+        self.school_progress_nodes.clear()
         self.marked_classes = set()
         if self.report:
             try:
@@ -783,6 +800,8 @@ class PaymentsApp:
                 self.register_class_progress(child, ("class", payment_key(school.name), payment_key(group.label)))
                 if first_class is None:
                     first_class = child
+            self.school_progress_nodes.add(node)
+            self.render_progress(node)
         if self.crm and self.report:
             self.add_crm_only_classes()
         selected = next((node for node in (*self.groups, *self.crm_classes) if self.selection_key(node) == saved), None)
@@ -791,6 +810,8 @@ class PaymentsApp:
             self.schools.focus(node_to_show)
             self.schools.see(node_to_show)
             self.show_selection()
+        else:
+            self.show_school_alias(None)
 
     def selection_key(self, node):
         if node in self.groups:
@@ -801,8 +822,24 @@ class PaymentsApp:
 
     def register_class_progress(self, node, key):
         self.progress_keys[node] = key
-        symbol = "—" if self.marked_classes is None else ("☑" if key in self.marked_classes else "☐")
+        self.render_progress(node)
+
+    def progress_rows(self, node):
+        if node in self.school_progress_nodes:
+            return self.schools.get_children(node)
+        return (node,) if node in self.progress_keys else ()
+
+    def render_progress(self, node):
+        rows = self.progress_rows(node)
+        if not rows:
+            return
+        is_school = node in self.school_progress_nodes
+        count = sum(self.progress_keys[row] in self.marked_classes for row in rows) if self.marked_classes else 0
+        marked = count == len(rows)
+        symbol = "—" if self.marked_classes is None else ("☑" if marked else "◩" if count else "☐")
+        tag = ("processed_school" if marked else "school") if is_school else ("processed_class" if marked else "")
         self.schools.set(node, "processed", symbol)
+        self.schools.item(node, tags=(tag,) if tag else ())
 
     def click_class_progress(self, event):
         if self.schools.identify_region(event.x, event.y) != "cell":
@@ -813,22 +850,29 @@ class PaymentsApp:
         return None
 
     def toggle_class_progress(self, node):
-        key = self.progress_keys.get(node)
-        if not key or not self.report:
+        rows = self.progress_rows(node)
+        if not rows or not self.report:
             return None
+        keys = {self.progress_keys[row] for row in rows}
+        recover = self.marked_classes is None
         try:
-            if self.marked_classes is None:
+            if recover:
                 self.marked_classes = self.class_progress.marked(self.report.day)
-            marked = key not in self.marked_classes
-            self.class_progress.set_marked(self.report.day, key, marked)
+            marked = not keys <= self.marked_classes
+            self.class_progress.set_marked(self.report.day, keys, marked)
         except (OSError, sqlite3.Error):
-            messagebox.showerror("Отметки классов", "Не удалось сохранить отметку класса.", parent=self.root)
+            messagebox.showerror("Отметки школ и классов", "Не удалось сохранить отметки.", parent=self.root)
             return "break"
         if marked:
-            self.marked_classes.add(key)
+            self.marked_classes.update(keys)
         else:
-            self.marked_classes.discard(key)
-        self.schools.set(node, "processed", "☑" if marked else "☐")
+            self.marked_classes.difference_update(keys)
+        if recover:
+            for item in (*self.progress_keys, *self.school_progress_nodes):
+                self.render_progress(item)
+        else:
+            for item in {*rows, node, self.schools.parent(node)}:
+                self.render_progress(item)
         return "break"
 
     def add_crm_only_classes(self):
@@ -847,6 +891,50 @@ class PaymentsApp:
             node = self.schools.insert(buildings[school], "end", text=label, values=(0,))
             self.crm_classes[node] = deal
             self.register_class_progress(node, ("deal", "", deal.deal_id))
+        for school, node in buildings.items():
+            if school != "Другие карточки":
+                self.school_progress_nodes.add(node)
+                self.render_progress(node)
+
+    def show_school_alias(self, school):
+        if school == self.alias_school:
+            return
+        self.alias_school = school
+        if school:
+            self.school_alias.set(self.school_aliases.get(normalize(school), ""))
+            self.alias_frame.pack(fill="x", pady=(0, 8), before=self.tabs)
+        else:
+            self.alias_frame.pack_forget()
+
+    def save_school_alias(self):
+        if not self.alias_school:
+            return
+        key = normalize(self.alias_school)
+        alias = " ".join(self.school_alias.get().split())
+        self.school_alias.set(alias)
+        if self.school_aliases.get(key, "") == alias:
+            return
+        aliases = self.school_aliases.copy()
+        if alias:
+            aliases[key] = alias
+        else:
+            aliases.pop(key, None)
+        try:
+            save_mappings(self.school_alias_path, aliases)
+        except OSError:
+            messagebox.showerror("Сокращение в amoCRM", "Не удалось сохранить сокращение школы.", parent=self.root)
+            return
+        self.school_aliases = aliases
+        self.crm = None
+        self.crm_snapshot = CrmSnapshot(())
+        self.confirmed.clear()
+        self.saved = None
+        self.open_button.state(["disabled"])
+        self.refresh_class_browser()
+        self.update_comparison_button()
+        self.status.set(f"Сокращение в amoCRM сохранено: {alias}" if alias else "Восстановлен обычный поиск школы.")
+        if self.crm_connected:
+            self.search_crm()
 
     def collect_warnings(self, comparison):
         warnings = []
@@ -870,6 +958,9 @@ class PaymentsApp:
     def show_selection(self, _event=None):
         selection = self.schools.selection()
         self.current_class = self.current_key = None
+        school_node = selection[0] if selection else ""
+        report_school = school_node in self.groups and not self.schools.parent(school_node)
+        self.show_school_alias(self.groups[school_node][0] if report_school else None)
         if not selection:
             self.render_rosters(None)
             return
@@ -913,10 +1004,12 @@ class PaymentsApp:
             deal = next((row.deal for row in rows if row.deal), None)
             if not rows and self.crm:
                 preferred = self.mappings.get(roster_key(school_name, groups[0].label))
+                school_code = payment_school_code(school_name, self.school_aliases)
+                grade = class_key(groups[0].label)
                 candidates = [candidate for candidate in self.crm.deals if
                               (candidate.deal_id == preferred if preferred else
-                               (candidate.school_code, candidate.class_code) ==
-                               (payment_school_code(school_name), class_key(groups[0].label)))]
+                               (school_code, grade) == deal_key(candidate.title, school_code)
+                               and school_code and grade)]
                 if len(candidates) == 1:
                     deal = self.edited_deal(candidates[0])
             self.current_key = (self.list_key(deal.deal_id) if deal else
