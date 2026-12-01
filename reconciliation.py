@@ -1,0 +1,364 @@
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from zipfile import BadZipFile
+
+from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
+
+from name_matching import NAME_RE, match_names, normalize_name
+from payments import DailyReport, ImportErrorXlsx, Payment, TARIFFS, clean
+
+
+NOTE_COLUMNS = tuple(f"примечание {i}" for i in range(1, 6))
+DEAL_COLUMNS = ("id", "название сделки", "теги сделки")
+PREFIX = re.compile(r"^(?:автосделка\s*:\s*)?нг\b\s*", re.I)
+DEBT = re.compile(r"^\s*долг\b[\s:.–—-]*", re.I)
+NUMBERED = re.compile(r"^\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-я]))")
+NOTE_EVENT = re.compile(r"\b(?:оплат\w*|предоплат\w*|добавить|заменить|добавил\w*)\b")
+LATIN_LETTERS = str.maketrans("abcehkmoptxy", "авсенкмортху")
+EMPTY_DEBT = {"нет", "нет долга", "нет долгов", "долгов нет", "0", "все оплатили", "все оплачено"}
+CONFIRMED_MATCHES = {"Совпали имя и фамилия", "Однозначная фамилия в списке", "Подтверждено менеджером"}
+
+
+def normalize(value: object) -> str:
+    text = unicodedata.normalize("NFKC", str(value) if value is not None else "")
+    text = "".join(char for char in text if unicodedata.category(char) != "Cf")
+    return clean(text).casefold().replace("ё", "е")
+
+
+def class_key(label: str) -> str:
+    text = normalize(label)
+    text = re.sub(r'[«»"„“”\']', "", text)
+    text = re.sub(r"\bкласс\b", "", text).strip()
+    match = re.fullmatch(r"(\d{1,2})\s*(?:(\d{1,2})\s*)?[- ]*([a-zа-я])(\d*)", text)
+    if match and (not match[2] or match[1] == match[2]):
+        return match[1] + match[3].translate(LATIN_LETTERS) + match[4]
+    group = re.search(r"\b(?:группа|гр\.?|детский сад)\b", text)
+    if group:
+        label = re.sub(r"\b(?:группа|гр\.?|детский сад)\b[. ]*", "", text).strip()
+        return f"группа {label}" if label else ""
+    return ""
+
+
+def payment_school_code(label: str) -> str:
+    text = normalize(label)
+    match = re.fullmatch(
+        r"(?:(?:г\.?\s*|город\s+)?москва\s*[,.:–—-]?\s*)?"
+        r"(?:гбоу\s+)?школа\s*(?:№|no|n)?\s*(\d+)",
+        text,
+    )
+    return match[1] if match else ""
+
+
+def deal_key(title: str) -> tuple[str, str]:
+    tail = PREFIX.sub("", title, count=1)
+    match = re.fullmatch(r"(.+?)\s+(\S+?)(?:\s*[-–—]\s*(?:сп|до)\s*\d+)?", tail, re.I)
+    return (normalize(match[2]), class_key(match[1])) if match else ("", "")
+
+
+def roster_key(school: str, grade: str) -> str:
+    return f"{normalize(school)}|{class_key(grade) or normalize(grade)}"
+
+
+def mapping_key(payment: Payment) -> str:
+    return roster_key(payment.school, " ".join((payment.grade, payment.letter)).strip())
+
+
+def load_mappings(path: Path) -> dict[str, str]:
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {key: value for key, value in stored.items() if isinstance(value, str)} if isinstance(stored, dict) else {}
+
+
+def save_mappings(path: Path, mappings: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(mappings, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+@dataclass(frozen=True)
+class Deal:
+    deal_id: str
+    title: str
+    school_code: str
+    class_code: str
+    source: str
+    people: tuple[str, ...]
+    list_issue: str = ""
+    order_people: tuple[str, ...] = ()
+    order_issue: str = ""
+    debt_notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DealIssue:
+    deal_id: str
+    title: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CrmFile:
+    deals: tuple[Deal, ...]
+    issues: tuple[DealIssue, ...]
+
+
+@dataclass(frozen=True)
+class ReconciliationRow:
+    payment: Payment
+    deal: Deal | None
+    matched_name: str
+    status: str
+    detail: str = ""
+    candidates: tuple[Deal, ...] = ()
+    name_choices: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    rows: tuple[ReconciliationRow, ...]
+    issues: tuple[DealIssue, ...]
+    deal_count: int
+
+
+@dataclass(frozen=True)
+class ClassReconciliation:
+    deal: Deal | None
+    order_people: tuple[str, ...]
+    debtors: tuple[str, ...]
+    credited: tuple[str, ...]
+    warnings: tuple[str, ...]
+    can_copy: bool
+
+    @property
+    def clipboard_text(self) -> str:
+        if not self.can_copy:
+            return ""
+        if not self.debtors:
+            return "Долг: нет"
+        return "Долг:\n" + "\n".join(f"{index}. {person}" for index, person in enumerate(self.debtors, 1))
+
+
+@dataclass(frozen=True)
+class NoteList:
+    people: tuple[str, ...]
+    unrecognized: int = 0
+
+
+def parse_people(lines: list[str]) -> NoteList:
+    people = []
+    unrecognized = 0
+    for line in lines:
+        raw = normalize(line).strip(" .,;")
+        if not raw:
+            continue
+        name = NUMBERED.sub("", raw).strip(" .,;")
+        if NAME_RE.fullmatch(normalize_name(name)) and not NOTE_EVENT.search(name):
+            display = re.sub(r"^\s*\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-яё]))",
+                             "", clean(line), flags=re.I).strip(" .,;")
+            people.append(display)
+        else:
+            unrecognized += 1
+    return NoteList(tuple(people), unrecognized)
+
+
+def order_people(note: str, grade: str) -> NoteList | None:
+    lines = [line.strip() for line in note.splitlines() if line.strip()]
+    if not lines or NOTE_EVENT.search(normalize(lines[0])):
+        return None
+    heading = re.split(r"\s+[–—-]\s+|\s*\(", lines[0], maxsplit=1)[0].strip(" :")
+    if normalize(heading).startswith("список"):
+        return parse_people(lines[1:])
+    heading_grade = class_key(heading)
+    if heading_grade:
+        return parse_people(lines[1:]) if heading_grade == grade else None
+    normalized = [normalize(line) for line in lines]
+    if normalized and NUMBERED.match(normalized[0]):
+        return parse_people(lines)
+    if len(lines) >= 2:
+        names = parse_people(lines)
+        if len(names.people) == len(lines) and all(len(name.split()) >= 2 for name in names.people):
+            return names
+    return None
+
+
+def select_note_list(lists: list[NoteList], source: str) -> tuple[tuple[str, ...], str]:
+    unique = {(tuple(sorted(map(normalize, value.people))), value.unrecognized): value for value in lists}
+    if len(unique) > 1:
+        return (), "Найдено несколько разных списков"
+    if unique:
+        selected = next(iter(unique.values()))
+        if selected.unrecognized:
+            return selected.people, f"{source}: не распознано строк — {selected.unrecognized}"
+        return selected.people, ""
+    return (), "Список отсутствует в выгрузке"
+
+
+def pick_lists(notes: list[str], grade: str) -> tuple[str, tuple[str, ...], str, tuple[str, ...], str]:
+    debts = []
+    orders = []
+    for note in notes:
+        if DEBT.match(note):
+            body = DEBT.sub("", note, count=1).strip()
+            if normalize(body).strip(" .") in EMPTY_DEBT:
+                debts.append(NoteList(()))
+            elif body:
+                debts.append(parse_people(body.splitlines()))
+            else:
+                debts.append(NoteList((), 1))
+        else:
+            order = order_people(note, grade)
+            if order is not None and (order.people or order.unrecognized):
+                orders.append(order)
+    order_people_list, order_issue = select_note_list(orders, "Список на заказ")
+    if debts:
+        people, issue = select_note_list(debts, "Долг")
+        if issue and not people and len(debts) == 1:
+            issue = "Не удалось прочитать список в примечании «Долг»"
+        if not orders:
+            order_issue = "Исходный список на заказ отсутствует в выгрузке"
+        elif order_issue == "Найдено несколько разных списков":
+            order_issue = "Найдено несколько исходных списков на заказ"
+        return "Долг", people, issue, order_people_list, order_issue
+    return ("Список на заказ" if orders else "", order_people_list,
+            order_issue, order_people_list, order_issue)
+
+
+def read_crm(path: Path) -> CrmFile:
+    try:
+        workbook = load_workbook(path, read_only=True, data_only=True)
+    except (OSError, BadZipFile, InvalidFileException, KeyError, ValueError) as error:
+        raise ImportErrorXlsx("Не удалось открыть выгрузку amoCRM в формате Excel.") from error
+    deals = {}
+    issues = []
+    conflicting = set()
+    found = False
+    try:
+        for sheet in workbook.worksheets:
+            sheet.reset_dimensions()
+            rows = iter(sheet.values)
+            columns = {normalize(value): index for index, value in enumerate(next(rows, ())) if clean(value)}
+            if not all(name in columns for name in DEAL_COLUMNS) or not any(name in columns for name in NOTE_COLUMNS):
+                continue
+            found = True
+            for row in rows:
+                fields = {name: clean(row[index]) for name, index in columns.items()
+                          if index < len(row) and name in DEAL_COLUMNS}
+                title = fields.get("название сделки", "")
+                deal_id = fields.get("id", "")
+                tags = re.split(r"[,;\n]+", str(row[columns["теги сделки"]] or "")) if len(row) > columns["теги сделки"] else []
+                prefix = bool(PREFIX.match(title))
+                tag = any(normalize(value) == "нг" for value in tags)
+                if prefix != tag:
+                    issues.append(DealIssue(deal_id, title, "Указан только префикс НГ" if prefix else "Указан только тег НГ"))
+                if not (prefix and tag):
+                    continue
+                if not deal_id:
+                    issues.append(DealIssue("", title, "В сделке НГ отсутствует ID"))
+                    continue
+                notes = [str(row[columns[name]]).strip() for name in NOTE_COLUMNS
+                         if name in columns and len(row) > columns[name] and clean(row[columns[name]])]
+                code, grade = deal_key(title)
+                source, people, issue, roster, roster_issue = pick_lists(notes, grade)
+                debt_notes = tuple(note for note in notes if DEBT.match(note))
+                deal = Deal(deal_id, title, code, grade, source, people, issue, roster, roster_issue, debt_notes)
+                if deal_id in conflicting:
+                    continue
+                if deal_id in deals and deals[deal_id] != deal:
+                    del deals[deal_id]
+                    conflicting.add(deal_id)
+                    issues.append(DealIssue(deal_id, title, "Строки выгрузки с этим ID сделки расходятся"))
+                    continue
+                deals[deal_id] = deal
+    finally:
+        workbook.close()
+    if not found:
+        raise ImportErrorXlsx("В выгрузке amoCRM нужны колонки ID, Название сделки, Теги сделки и Примечание 1–5.")
+    return CrmFile(tuple(deals.values()), tuple(issues))
+
+
+def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None = None,
+              *, require_saved_mapping: bool = False) -> Reconciliation:
+    mappings = mappings or {}
+    by_id = {deal.deal_id: deal for deal in crm.deals}
+    by_class = defaultdict(list)
+    for deal in crm.deals:
+        if deal.school_code and deal.class_code:
+            by_class[deal.school_code, deal.class_code].append(deal)
+    rows = []
+    for school in report.schools:
+        code = payment_school_code(school.name)
+        for group in school.classes:
+            grade = class_key(group.label)
+            possible = tuple(by_class[code, grade]) if code and grade else ()
+            for payment in group.payments:
+                mapped = mappings.get(mapping_key(payment))
+                if mapped in by_id:
+                    candidates = (by_id[mapped],)
+                elif mapped and require_saved_mapping:
+                    rows.append(ReconciliationRow(payment, None, "", "Сохранённая карточка недоступна",
+                                                  f"Сделка {mapped}. Укажите карточку заново.", possible))
+                    continue
+                else:
+                    candidates = possible
+                rows.append(match_payment(payment, candidates))
+    return Reconciliation(tuple(rows), crm.issues, len(crm.deals))
+
+
+def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> ReconciliationRow:
+    if not candidates:
+        return ReconciliationRow(payment, None, "", "Нужно сопоставить карточку")
+    if len(candidates) != 1:
+        return ReconciliationRow(payment, None, "", "Несколько карточек класса",
+                                 ", ".join(deal.deal_id for deal in candidates), candidates)
+    deal = candidates[0]
+    if deal.list_issue and not deal.people:
+        return ReconciliationRow(payment, deal, "", deal.list_issue)
+    match = match_names(payment.name, deal.people, deal.order_people)
+    status = match.status
+    detail = match.reason
+    if payment.quantity and payment.quantity > 1:
+        detail = f"Групповой заказ: {payment.quantity} поз. {detail}".strip()
+        status = "Групповой заказ — проверить"
+    return ReconciliationRow(payment, deal, match.person, status, detail, name_choices=match.suggestions)
+
+
+def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None = None) -> ClassReconciliation:
+    if deal is None:
+        deal = next((row.deal for row in rows if row.deal), None)
+    if deal is None:
+        warnings = tuple(dict.fromkeys(f"{row.payment.name} — {row.status}" for row in rows))
+        warnings = warnings or ("Карточка класса отсутствует",)
+        return ClassReconciliation(None, (), (), (), warnings, False)
+
+    exceptions = ([deal.list_issue] if deal.list_issue else []) + ([deal.order_issue] if deal.order_issue else [])
+    safe_matches = defaultdict(list)
+    for row in rows:
+        if row.status not in CONFIRMED_MATCHES:
+            detail = f" ({row.detail})" if row.detail else ""
+            exceptions.append(f"{row.payment.name} — {row.status}{detail}")
+        elif row.payment.amount not in TARIFFS or row.payment.quantity != 1:
+            exceptions.append(f"{row.payment.name} — сумма или состав заказа требуют проверки")
+        elif row.matched_name:
+            safe_matches[normalize(row.matched_name)].append(row)
+
+    credited_keys = set()
+    for name, matches in safe_matches.items():
+        if len(matches) == 1 and sum(normalize(person) == name for person in deal.people) == 1:
+            credited_keys.add(name)
+        else:
+            exceptions.append(f"{matches[0].matched_name} — несколько строк списка или оплат")
+
+    credited = tuple(person for person in deal.people if normalize(person) in credited_keys)
+    debtors = tuple(person for person in deal.people if normalize(person) not in credited_keys)
+    return ClassReconciliation(deal, deal.order_people, debtors, credited,
+                               tuple(dict.fromkeys(exceptions)), bool(deal.source and not deal.list_issue))

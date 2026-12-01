@@ -1,0 +1,168 @@
+import os
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+from openpyxl import Workbook, load_workbook
+
+from excel_report import save_report
+from payments import ClassPayments, DailyReport, ImportErrorXlsx, Payment, SchoolPayments, read_payments
+from reconciliation import class_reconciliation, load_mappings, mapping_key, read_crm, reconcile, save_mappings
+
+
+DAY = date(2026, 11, 30)
+SCHOOL = "г. Москва, Школа № 1101"
+HEADERS = ("ID", "Название сделки", "Теги сделки", "Примечание 1", "Примечание 2")
+
+
+def report_for(payment):
+    group = ClassPayments(f"{payment.grade} {payment.letter}", (payment,))
+    return DailyReport(DAY, (SchoolPayments(payment.school, (group,)),), ())
+
+
+class ReconciliationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.payment = Payment(SCHOOL, "3", "Г", "Иванов Иван", 1500, 1, "pay-1")
+
+    def crm(self, *rows, headers=HEADERS):
+        path = self.folder / "crm.xlsx"
+        with_workbook = Workbook()
+        with_workbook.active.append(headers)
+        for row in rows:
+            with_workbook.active.append(row)
+        with_workbook.save(path)
+        with_workbook.close()
+        return read_crm(path)
+
+    def test_strict_new_year_scope_and_debt_precedence(self):
+        crm = self.crm(
+            (100, "Автосделка: НГ 3г 1101-сп2", "работа, нг", "3г\n1. Иванов Иван\n2. Сидоров Сидор", "Долг:\n1. Сидоров Сидор"),
+            (200, "Автосделка: НГ 3г 1101-сп1", "работа", "Долг:\n1. Иванов Иван"),
+            (300, "Автосделка: 3г 1101-сп1", "НГ", "Долг:\n1. Иванов Иван"),
+            (400, "Автосделка: 3г 1101-сп1", "работа", "Долг:\n1. Иванов Иван"),
+        )
+        self.assertEqual([deal.deal_id for deal in crm.deals], ["100"])
+        self.assertEqual([issue.deal_id for issue in crm.issues], ["200", "300"])
+        item = reconcile(report_for(self.payment), crm).rows[0]
+        self.assertEqual(item.deal.source, "Долг")
+        self.assertEqual(item.status, "Человек отсутствует в списке")
+
+    def test_order_roster_is_used_in_absence_of_debt(self):
+        crm = self.crm(
+            (100, "Автосделка: НГ 3г 1101-сп2", "НГ", "3г (2 человека)\n1. Иванов Иван\n2. Сидоров Сидор",
+             "Оплатила заказ"),
+        )
+        comparison = reconcile(report_for(self.payment), crm)
+        self.assertEqual(comparison.rows[0].deal.source, "Список на заказ")
+        self.assertEqual(comparison.rows[0].status, "Совпали имя и фамилия")
+        self.assertEqual(comparison.rows[0].matched_name, "Иванов Иван")
+
+        one = self.crm((100, "Автосделка: НГ 3г 1101-сп2", "НГ", "3г\n1) Иванов"))
+        self.assertEqual(reconcile(report_for(self.payment), one).rows[0].status, "Однозначная фамилия в списке")
+
+    def test_no_list_and_unreadable_or_conflicting_debt(self):
+        title = "Автосделка: НГ 3г 1101-сп2"
+        for notes, status in (
+            ((), "Список отсутствует в выгрузке"),
+            (("Оплатила заказ",), "Список отсутствует в выгрузке"),
+            (("3г\n1. Иванов Иван", "Долг:"), "Не удалось прочитать список в примечании «Долг»"),
+            (("Долг: Иванов Иван", "Долг: Иванов Пётр"), "Найдено несколько разных списков"),
+        ):
+            with self.subTest(notes=notes):
+                crm = self.crm((100, title, "НГ", *notes))
+                self.assertEqual(reconcile(report_for(self.payment), crm).rows[0].status, status)
+
+    def test_group_order_and_manual_school_mapping(self):
+        crm = self.crm(
+            (100, "Автосделка: НГ 3г 1101-сп2", "НГ", "Долг: Иванов Иван"),
+            (200, "Автосделка: НГ 3г 1101-сп1", "НГ", "Долг: Иванов Иван"),
+        )
+        self.assertEqual(reconcile(report_for(self.payment), crm).rows[0].status, "Несколько карточек класса")
+        group = Payment("Школа Панорама", "3", "Г", "Иванов Иван", 3000, 2, "pay-2")
+        path = self.folder / "prefs" / "crm-mappings.json"
+        save_mappings(path, {mapping_key(group): "200"})
+        item = reconcile(report_for(group), crm, load_mappings(path)).rows[0]
+        self.assertEqual(item.deal.deal_id, "200")
+        self.assertEqual(item.status, "Групповой заказ — проверить")
+        self.assertIn("2 поз.", item.detail)
+
+    def test_class_lists_and_clipboard_are_distinct(self):
+        crm = self.crm(
+            (100, "Автосделка: НГ 3г 1101-сп2", "НГ",
+             "3г\n1. Иванов Иван\n2. Сидоров Сидор\n3. Петров Пётр\n4. Орлов Олег",
+             "Долг:\n1. Иванов Иван\n2. Сидоров Сидор\n3. Петров Пётр"),
+        )
+        payments = (
+            self.payment,
+            Payment(SCHOOL, "3", "Г", "Сидоров Сидор", 750, 1, "pay-2"),
+            Payment(SCHOOL, "3", "Г", "Петров Пётр", 3000, 2, "pay-3"),
+        )
+        group = ClassPayments("3 Г", payments)
+        report = DailyReport(DAY, (SchoolPayments(SCHOOL, (group,)),), ())
+        view = class_reconciliation(reconcile(report, crm).rows)
+        self.assertEqual(len(view.order_people), 4)
+        self.assertEqual(view.deal.debt_notes, ("Долг:\n1. Иванов Иван\n2. Сидоров Сидор\n3. Петров Пётр",))
+        self.assertEqual(view.credited, ("Иванов Иван",))
+        self.assertEqual(view.debtors, ("Сидоров Сидор", "Петров Пётр"))
+        self.assertEqual(view.clipboard_text, "Долг:\n1. Сидоров Сидор\n2. Петров Пётр")
+        self.assertEqual(len(view.warnings), 2)
+
+    def test_explicit_empty_and_partially_read_debt(self):
+        title = "Автосделка: НГ 3г 1101-сп2"
+        crm = self.crm((100, title, "НГ", "3г\n1. Иванов Иван", "Долг: нет"))
+        view = class_reconciliation((), crm.deals[0])
+        self.assertTrue(view.can_copy)
+        self.assertEqual(view.clipboard_text, "Долг: нет")
+
+        crm = self.crm((100, title, "НГ", "Долг:\n1. Иванов Иван\n2. ???"))
+        view = class_reconciliation(reconcile(report_for(self.payment), crm).rows)
+        self.assertFalse(view.can_copy)
+        self.assertEqual(view.clipboard_text, "")
+        self.assertIn("2. ???", view.deal.debt_notes[0])
+        self.assertTrue(any("не распознано" in warning for warning in view.warnings))
+        self.assertTrue(any("Исходный список на заказ отсутствует" in warning for warning in view.warnings))
+
+    def test_reconciliation_export_and_input_validation(self):
+        with self.assertRaises(ImportErrorXlsx):
+            self.crm((100, "что-то"), headers=("ID", "Название сделки"))
+        crm = self.crm(
+            (100, "НГ 3г 1101-сп2", "НГ", "Долг: Иванов Иван"),
+            (200, "НГ 3а 1101-сп2", "работа"),
+        )
+        report = report_for(self.payment)
+        path = self.folder / "report.xlsx"
+        save_report(report, path, reconcile(report, crm))
+        book = load_workbook(path)
+        self.addCleanup(book.close)
+        sheet = book["Сверка с должниками"]
+        self.assertEqual(sheet["F6"].value, "100")
+        self.assertEqual(sheet["G6"].value, "Долг")
+        self.assertEqual(sheet["D6"].value, 1500)
+        self.assertEqual(sheet.auto_filter.ref, "A5:J6")
+        self.assertEqual(book["Проверить сделки"]["C4"].value, "Указан только префикс НГ")
+
+    @unittest.skipUnless(os.environ.get("OPLATI_CRM_SAMPLE") and os.environ.get("OPLATI_SAMPLE"),
+                         "Set both sample workbook paths")
+    def test_supplied_workbooks(self):
+        crm = read_crm(Path(os.environ["OPLATI_CRM_SAMPLE"]))
+        payments = read_payments(Path(os.environ["OPLATI_SAMPLE"]))
+        result = reconcile(payments.report(DAY), crm)
+        self.assertEqual((len(crm.deals), len(crm.issues)), (434, 33))
+        self.assertEqual(sum(deal.source == "Долг" for deal in crm.deals), 84)
+        self.assertEqual((len(result.rows), sum(row.payment.amount for row in result.rows)), (105, 151850))
+        self.assertTrue(any(row.deal and row.deal.source == "Список на заказ" and
+                            row.status == "Совпали имя и фамилия" for row in result.rows))
+        grade_rows = tuple(row for row in result.rows if row.payment.school == SCHOOL and
+                           row.payment.grade == "2" and row.payment.letter == "В")
+        self.assertEqual(len(grade_rows), 2)
+        grade_view = class_reconciliation(grade_rows)
+        self.assertEqual(len(grade_view.credited), 2)
+        self.assertEqual(len(grade_view.debtors), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

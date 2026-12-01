@@ -1,0 +1,26 @@
+param(
+    [string]$Python = "python",
+    [string]$OutputDirectory = "dist"
+)
+
+$ErrorActionPreference = "Stop"
+$previousPythonPath = $env:PYTHONPATH
+Push-Location $PSScriptRoot
+try {
+    $env:PYTHONPATH = Join-Path $PSScriptRoot ".build\crm-packages"
+    if (-not (Test-Path (Join-Path $env:PYTHONPATH "PyInstaller\__main__.py")) -or
+        -not (Test-Path (Join-Path $env:PYTHONPATH "playwright\driver\node.exe"))) {
+        & $Python -m pip install --target $env:PYTHONPATH -r requirements.txt PyInstaller==6.19.0
+        if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
+    }
+
+    $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati",
+                 "--collect-data", "playwright", "--workpath", ".build\work-crm",
+                 "--specpath", ".build", "--distpath", $OutputDirectory, "app.py")
+    & $Python -S -m PyInstaller @options
+    if ($LASTEXITCODE -ne 0) { throw "Windows build failed." }
+}
+finally {
+    $env:PYTHONPATH = $previousPythonPath
+    Pop-Location
+}

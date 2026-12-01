@@ -1,0 +1,134 @@
+import os
+import tempfile
+import unittest
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from openpyxl import Workbook, load_workbook
+
+from excel_report import save_report
+from payments import ImportErrorXlsx, eligible, read_payments
+
+
+DAY = date(2026, 11, 30)
+HEADERS = ("школа", "класс", "Класс_буква", "Name", "orderid",
+           "price", "Currency", "Payment status", "sent", "products")
+
+
+def payment_row(order, **changes):
+    values = dict(zip(HEADERS, (
+        "Школа № 1", "3", "А", "Иванов Иван", order, "1400", "RUB",
+        "Paid", "2026-11-30 20:34:12", "Фото - 1x1400 = 1400",
+    )))
+    values.update(changes)
+    return [values[column] for column in HEADERS]
+
+
+class PaymentTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+
+    def source(self, rows, headers=HEADERS):
+        path = self.folder / "выгрузка.xlsx"
+        book = Workbook()
+        sheet = book.active
+        sheet.append(headers)
+        for index, row in enumerate(rows, 2):
+            sheet.append(row)
+            for column, value in enumerate(row, 1):
+                if isinstance(value, str) and value.startswith("="):
+                    sheet.cell(index, column).data_type = "s"
+        book.save(path)
+        book.close()
+        return path
+
+    def test_exact_tariffs_halves_and_integer_multiples(self):
+        for tariff in (1300, 1400, 1500, 1600):
+            for value in (tariff // 2, tariff, tariff * 2, tariff * 3, tariff * 4, tariff * 27):
+                with self.subTest(value=value):
+                    self.assertTrue(eligible(Decimal(value)))
+        for value in ("0", "-1400", "645", "1290", "1390", "1490", "2250", "1500.50", "NaN"):
+            with self.subTest(value=value):
+                self.assertFalse(eligible(Decimal(value)))
+
+    def test_report_and_review(self):
+        source = self.source([
+            payment_row("1"),
+            payment_row("1", sent=datetime(2026, 11, 30, 21, 33)),
+            payment_row("2", школа=" ШКОЛА  № 1 ", Класс_буква="а", Name="Иванов Пётр", price="3 000,00",
+                        products="Фото - 2x1500 = 3000"),
+            payment_row("3", price=3000, products="Фото - 12x250 = 3000"),
+            payment_row("4", price=1290),
+            payment_row("5", **{"Payment status": "Unpaid"}),
+            payment_row("6", Currency="USD"),
+            payment_row("7", price=700, класс="Корпус 7", Класс_буква="Группа 2"),
+            payment_row("8", sent="2026-12-01 00:00:00"),
+            payment_row("9", Name=None),
+            payment_row("10", price="ошибка"),
+            payment_row("11", sent="вчера"),
+            payment_row("12"),
+            payment_row("12", price=1500),
+        ])
+        data = read_payments(source)
+        report = data.report(DAY)
+        self.assertEqual((report.count, report.total), (4, 8100))
+        groups = report.schools[0].classes
+        self.assertEqual([group.label for group in groups], ["3 А", "Корпус 7 Группа 2"])
+        self.assertEqual([payment.surname for payment in groups[0].payments], ["Иванов"] * 3)
+        self.assertCountEqual([payment.quantity for payment in groups[0].payments], [1, 2, 12])
+        self.assertEqual([issue.row for issue in report.review], [11, 12, 13, 14, 15])
+        self.assertEqual(data.report(date(2026, 12, 1)).count, 1)
+
+    def test_missing_columns(self):
+        with self.assertRaisesRegex(ImportErrorXlsx, "price"):
+            read_payments(self.source([], headers=("школа", "sent")))
+
+    def test_workbook_navigation_formulas_and_text_cells(self):
+        source = self.source([
+            payment_row("1", школа="=Тест: [школа]", Name="=Фамилия Имя"),
+            payment_row("2", школа="=Тест: [школа]", price=3000, products="Фото - 2x1500 = 3000"),
+            payment_row("3", Name=None),
+        ])
+        report = read_payments(source).report(DAY)
+        path = self.folder / "отчёт.xlsx"
+        save_report(report, path)
+        book = load_workbook(path)
+        self.addCleanup(book.close)
+        summary = book["Сводка"]
+        school = book.worksheets[1]
+        self.assertEqual(summary["A6"].value, "=Тест: [школа]")
+        self.assertEqual(summary["A6"].data_type, "s")
+        self.assertEqual(summary["A6"].hyperlink.location, f"'{school.title}'!A1")
+        self.assertEqual(school["A4"].hyperlink.location, "'Сводка'!A1")
+        self.assertEqual(school["A8"].data_type, "s")
+        self.assertEqual(school["A8"].comment.text, "=Фамилия Имя")
+        self.assertEqual(school["C9"].value, 2)
+        self.assertEqual(school["B10"].value, "=SUM(B8:B9)")
+        self.assertIn("Проверить", book.sheetnames)
+
+        empty_path = self.folder / "пусто.xlsx"
+        save_report(read_payments(source).report(date(2026, 12, 1)), empty_path)
+        empty = load_workbook(empty_path)
+        self.addCleanup(empty.close)
+        self.assertEqual(empty.sheetnames, ["Сводка"])
+        self.assertEqual(empty.active["A6"].value, "За эту дату подходящих оплат нет")
+
+    @unittest.skipUnless(os.environ.get("OPLATI_SAMPLE"), "Set OPLATI_SAMPLE to the supplied workbook")
+    def test_supplied_workbook(self):
+        data = read_payments(Path(os.environ["OPLATI_SAMPLE"]))
+        report = data.report(DAY)
+        self.assertEqual((report.count, report.total, len(report.schools)), (105, 151850, 7))
+        self.assertEqual(sum(len(school.classes) for school in report.schools), 52)
+        self.assertEqual(data.report(date(2026, 12, 1)).count, 0)
+        for day, expected_quantity in ((date(2026, 11, 27), 12), (DAY, 2)):
+            self.assertTrue(any(
+                payment.amount == 3000 and payment.quantity == expected_quantity
+                for school in data.report(day).schools for group in school.classes for payment in group.payments
+            ))
+
+
+if __name__ == "__main__":
+    unittest.main()

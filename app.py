@@ -1,0 +1,1215 @@
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+import tkinter as tk
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from uuid import uuid4
+
+from playwright.sync_api import Error as BrowserError
+
+from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
+from edit_dialogs import ListDialog, PaymentDialog
+from excel_report import save_report
+from payments import DailyReport, ImportErrorXlsx, TARIFFS, read_payments
+from reconciliation import (
+    CONFIRMED_MATCHES, DEBT, NUMBERED, ClassReconciliation, class_key, class_reconciliation,
+    load_mappings, mapping_key, normalize, payment_school_code, pick_lists, reconcile, roster_key,
+    save_mappings,
+)
+
+
+BG = "#EDF2F8"
+WHITE = "#FFFFFF"
+NAVY = "#162A45"
+INK = "#263A55"
+MUTED = "#536B82"
+TEAL = "#09796F"
+PALE = "#E8F5F3"
+STRIPE = "#F2F6FB"
+
+
+def money(amount: int) -> str:
+    return f"{amount:,}".replace(",", " ") + " ₽"
+
+
+def add_tree(parent, **options):
+    tree = ttk.Treeview(parent, **options)
+    scroll = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    tree.pack(side="left", fill="both", expand=True)
+    scroll.pack(side="right", fill="y")
+    return tree
+
+
+class PaymentsApp:
+    def __init__(self, root: tk.Tk, initial_file: Path | None = None):
+        self.root = root
+        self.root.title("Оплаты по школам")
+        self.root.geometry("1290x755")
+        self.root.minsize(980, 590)
+        self.root.configure(bg=BG)
+        self.source: Path | None = None
+        self.crm = None
+        self.crm_snapshot = CrmSnapshot(())
+        self.crm_report = None
+        self.crm_connected = False
+        self.crm_busy = False
+        self.payment_edits = {}
+        self.list_edits = {}
+        self.base_report = None
+        self.current_class = None
+        self.current_key = None
+        local_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        crm_dir = local_dir / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
+        self.mapping_path = crm_dir / "crm-mappings.json"
+        self.mappings = load_mappings(self.mapping_path)
+        self.confirmed = {}
+        self.saved: Path | None = None
+        self.data = None
+        self.report: DailyReport | None = None
+        self.groups = {}
+        self.crm_classes = {}
+        self.rows_by_order = {}
+        self.rows_by_deal = {}
+        self.class_view: ClassReconciliation | None = None
+        self.import_warnings = ()
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.crm_pool = ThreadPoolExecutor(max_workers=1)
+        self.browser_crm = BrowserCrm(crm_dir / "browser-profile")
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.day = tk.StringVar(value=self.yesterday().strftime("%d.%m.%Y"))
+        self.file_label = tk.StringVar(value="Выберите выгрузку оплат в формате Excel")
+        self.crm_label = tk.StringVar(value="Подключите amoCRM для сверки с должниками")
+        self.status = tk.StringVar(value="После загрузки здесь появятся итоги сверки.")
+        self.heading = tk.StringVar(value="Оплатившие")
+        self.subheading = tk.StringVar(value="Выберите файл Excel и дату.")
+        self.warning_label = tk.StringVar()
+        self.stats = [tk.StringVar(value="—") for _ in range(4)]
+        self.configure_styles()
+        self.build()
+        self.day.trace_add("write", self.date_changed)
+        self.root.bind("<Control-o>", lambda _: self.choose_file())
+        self.root.bind("<Control-s>", lambda _: self.export())
+        if initial_file:
+            self.root.after_idle(lambda: self.load(initial_file))
+
+    @staticmethod
+    def yesterday() -> date:
+        return date.today() - timedelta(days=1)
+
+    def configure_styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure(".", font=("Segoe UI", 10), foreground=INK, background=WHITE)
+        style.configure("TButton", padding=(12, 8), background=STRIPE, bordercolor="#CCD9E7")
+        style.map("TButton", background=[("active", "#E0EAF5")])
+        style.configure("Accent.TButton", font=("Segoe UI Semibold", 10), background=TEAL,
+                        foreground=WHITE, bordercolor=TEAL)
+        style.map("Accent.TButton", background=[("disabled", "#DDE7EE"), ("active", "#07665E")],
+                  foreground=[("disabled", MUTED), ("!disabled", WHITE)])
+        style.configure("TEntry", padding=(7, 7), fieldbackground=WHITE, bordercolor="#CCD9E7")
+        style.configure("Treeview", rowheight=27, borderwidth=0, background=WHITE,
+                        fieldbackground=WHITE)
+        style.configure("Treeview.Heading", padding=(7, 6), font=("Segoe UI Semibold", 10),
+                        background=STRIPE, bordercolor=STRIPE)
+        style.map("Treeview", background=[("selected", "#D5EEE9")],
+                  foreground=[("selected", NAVY)])
+        style.configure("Vertical.TScrollbar", background="#DBE6F1", bordercolor=WHITE)
+
+    def build(self):
+        hero = tk.Frame(self.root, bg=NAVY)
+        hero.pack(fill="x")
+        tk.Label(hero, text="Оплаты по школам", font=("Segoe UI Semibold", 24),
+                 bg=NAVY, fg=WHITE).pack(anchor="w", padx=25, pady=(13, 0))
+        tk.Label(hero, text="Ежедневная сверка и списки по классам",
+                 font=("Segoe UI", 11), bg=NAVY, fg="#D0DFEE").pack(anchor="w", padx=27, pady=(0, 15))
+
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True, padx=22, pady=(14, 10))
+        toolbar = tk.Frame(body, bg=WHITE, padx=12, pady=10)
+        toolbar.pack(fill="x")
+        self.choose_button = ttk.Button(toolbar, text="Загрузить оплаты…", command=self.choose_file)
+        self.choose_button.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 10))
+        toolbar.columnconfigure(1, weight=1)
+        self.filename_widget = tk.Label(toolbar, textvariable=self.file_label, bg=WHITE, fg=INK,
+                                        anchor="w", width=1, font=("Segoe UI", 10))
+        self.filename_widget.grid(row=0, column=1, rowspan=2, sticky="ew", padx=(0, 12))
+        tk.Label(toolbar, text="Дата оплат", bg=WHITE, fg=MUTED).grid(row=0, column=2, sticky="w")
+        self.date_entry = ttk.Entry(toolbar, textvariable=self.day, width=13)
+        self.date_entry.grid(row=1, column=2, sticky="ew")
+        ttk.Button(toolbar, text="Вчера", command=self.set_yesterday).grid(row=1, column=3, padx=(8, 14))
+        self.export_button = ttk.Button(toolbar, text="Сохранить Excel…", style="Accent.TButton",
+                                        command=self.export, state="disabled")
+        self.export_button.grid(row=0, column=4, rowspan=2, sticky="e")
+        self.open_button = ttk.Button(toolbar, text="Открыть отчёт", command=self.open_report,
+                                      state="disabled")
+        self.open_button.grid(row=0, column=5, rowspan=2, sticky="e", padx=(8, 0))
+        self.crm_button = ttk.Button(toolbar, text="Подключить amoCRM…", command=self.connect_crm)
+        self.crm_button.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(8, 0))
+        tk.Label(toolbar, textvariable=self.crm_label, bg=WHITE, fg=MUTED, anchor="w",
+                 width=1, font=("Segoe UI", 10)).grid(
+                    row=2, column=1, columnspan=3, sticky="ew", padx=(0, 12), pady=(8, 0))
+        self.compare_button = ttk.Button(toolbar, text="Сверка с должниками", command=self.show_comparison,
+                                         state="disabled")
+        self.compare_button.grid(row=2, column=4, columnspan=2, sticky="e", pady=(8, 0))
+
+        metrics = tk.Frame(body, bg=BG)
+        metrics.pack(fill="x", pady=12)
+        for index, label in enumerate(("Школы", "Классы и группы", "Оплаты", "Сумма за день")):
+            metrics.columnconfigure(index, weight=1, uniform="stats")
+            card = tk.Frame(metrics, bg=WHITE, padx=12, pady=7)
+            card.grid(row=0, column=index, sticky="ew", padx=(0, 8 if index < 3 else 0))
+            tk.Label(card, text=label, bg=WHITE, fg=MUTED).pack(anchor="w")
+            tk.Label(card, textvariable=self.stats[index], bg=WHITE, fg=NAVY,
+                     font=("Segoe UI Semibold", 17)).pack(anchor="w")
+
+        content = ttk.Panedwindow(body, orient="horizontal")
+        content.pack(fill="both", expand=True)
+        left = tk.Frame(content, bg=WHITE, width=340, padx=10, pady=10)
+        right = tk.Frame(content, bg=WHITE, width=640, padx=10, pady=10)
+        content.add(left, weight=1)
+        content.add(right, weight=2)
+        tk.Label(left, text="Школы и классы", bg=WHITE, fg=NAVY,
+                 font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(1, 8))
+        self.schools = add_tree(left, columns=("count",), selectmode="browse")
+        self.schools.heading("#0", text="Школа / класс", anchor="w")
+        self.schools.column("#0", width=267, minwidth=145)
+        self.schools.heading("count", text="Оплат", anchor="center")
+        self.schools.column("count", width=70, minwidth=54, stretch=False, anchor="center")
+        self.schools.tag_configure("school", background=PALE, font=("Segoe UI Semibold", 10))
+        self.schools.bind("<<TreeviewSelect>>", self.show_selection)
+
+        tk.Label(right, textvariable=self.heading, bg=WHITE, fg=NAVY,
+                 font=("Segoe UI Semibold", 14)).pack(anchor="w")
+        tk.Label(right, textvariable=self.subheading, bg=WHITE, fg=MUTED,
+                 font=("Segoe UI", 10)).pack(anchor="w", pady=(0, 8))
+        self.tabs = ttk.Notebook(right)
+        self.tabs.pack(fill="both", expand=True)
+        comparison_tab = ttk.Frame(self.tabs, padding=4)
+        order_tab = ttk.Frame(self.tabs, padding=4)
+        crm_debt_tab = ttk.Frame(self.tabs, padding=4)
+        self.tabs.add(comparison_tab, text="Сверка класса")
+        self.tabs.add(order_tab, text="Список на заказ")
+        self.tabs.add(crm_debt_tab, text="Долг из amoCRM")
+        comparison_panes = ttk.Panedwindow(comparison_tab, orient="horizontal")
+        comparison_panes.pack(fill="both", expand=True)
+        paid_tab = ttk.Frame(comparison_panes, padding=(0, 0, 4, 0))
+        debt_tab = ttk.Frame(comparison_panes, padding=(4, 0, 0, 0))
+        comparison_panes.add(paid_tab, weight=3)
+        comparison_panes.add(debt_tab, weight=2)
+        ttk.Label(paid_tab, text="Оплаты из выгрузки", font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(1, 4))
+        ttk.Label(debt_tab, text="Должники после сверки", font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(1, 4))
+        payment_actions = ttk.Frame(paid_tab)
+        payment_actions.pack(side="bottom", fill="x", pady=(5, 0))
+        self.add_payment_button = ttk.Button(payment_actions, text="Добавить", command=lambda: self.edit_payment(add=True))
+        self.edit_payment_button = ttk.Button(payment_actions, text="Изменить", command=self.edit_payment)
+        self.delete_payment_button = ttk.Button(payment_actions, text="Удалить", command=self.delete_payment)
+        self.reset_payments_button = ttk.Button(payment_actions, text="Восстановить", command=self.reset_payments)
+        for button in (self.add_payment_button, self.edit_payment_button, self.delete_payment_button, self.reset_payments_button):
+            button.pack(side="left", padx=(0, 4))
+        self.names = add_tree(paid_tab, columns=("name", "amount", "quantity", "comparison"),
+                              show="headings", selectmode="browse")
+        for column, title, width, minimum, anchor, stretch in (
+            ("name", "Имя в выгрузке", 142, 85, "w", True),
+            ("amount", "Оплачено", 78, 70, "e", False),
+            ("quantity", "Поз.", 42, 42, "center", False),
+            ("comparison", "Сверка", 92, 82, "w", False),
+        ):
+            self.names.heading(column, text=title, anchor=anchor)
+            self.names.column(column, width=width, minwidth=minimum, anchor=anchor, stretch=stretch)
+        self.names.tag_configure("stripe", background=STRIPE)
+        self.names.tag_configure("class", background=PALE, font=("Segoe UI Semibold", 10))
+        self.names.tag_configure("review", background="#FFF2D6")
+        self.names.bind("<<TreeviewSelect>>", lambda _event: self.update_edit_buttons())
+        self.names.bind("<Double-1>", lambda _event: self.edit_payment())
+        self.order_caption = ttk.Label(order_tab)
+        self.order_caption.pack(anchor="w", pady=(3, 5))
+        self.crm_debt_caption = ttk.Label(crm_debt_tab)
+        self.crm_debt_caption.pack(anchor="w", pady=(3, 5))
+        self.list_buttons = {}
+        debt_actions = ttk.Frame(debt_tab)
+        debt_actions.pack(side="bottom", fill="x", pady=(5, 0))
+        self.remove_debtors_button = ttk.Button(debt_actions, text="Убрать выбранных", command=self.remove_debtors)
+        self.remove_debtors_button.pack(side="left", padx=(0, 4))
+        for section, tab in (("order", order_tab), ("raw", crm_debt_tab), ("result", debt_actions)):
+            button = ttk.Button(tab, text="Редактировать…", command=lambda key=section: self.edit_list(key))
+            if section == "result":
+                button.pack(side="left")
+            else:
+                button.pack(side="bottom", anchor="w", pady=(5, 0))
+            self.list_buttons[section] = button
+        self.crm_debt_text = self.build_readonly_text(crm_debt_tab)
+        self.debt_caption = ttk.Label(debt_tab)
+        self.debt_caption.pack(anchor="w", pady=(3, 5))
+        self.order_names = self.build_roster(order_tab)
+        self.debt_names = self.build_roster(debt_tab, selectmode="extended")
+        self.debt_names.bind("<<TreeviewSelect>>", lambda _event: self.update_edit_buttons())
+        self.debt_names.bind("<Delete>", self.remove_debtors)
+        class_actions = tk.Frame(right, bg=WHITE)
+        class_actions.pack(side="bottom", fill="x", before=self.tabs, pady=(8, 0))
+        self.copy_button = ttk.Button(class_actions, text="Скопировать список должников",
+                                        command=self.copy_debtors, state="disabled")
+        self.copy_button.pack(side="right")
+        self.write_debt_button = ttk.Button(class_actions, text="Обновить долг в amoCRM",
+                                              command=self.write_debt, state="disabled")
+        self.write_debt_button.pack(side="left")
+        self.open_deal_button = ttk.Button(class_actions, text="Открыть в amoCRM",
+                                           command=self.open_selected_deal, state="disabled")
+        self.open_deal_button.pack(side="left", padx=5)
+        self.class_warnings_frame = tk.Frame(right, bg="#FFF2D6", padx=8, pady=4)
+        self.class_warnings_title = tk.Label(self.class_warnings_frame, bg="#FFF2D6", fg="#65400D",
+                                             font=("Segoe UI Semibold", 10))
+        self.class_warnings_title.pack(anchor="w")
+        self.class_warnings_text = self.build_readonly_text(
+            self.class_warnings_frame, height=3, background="#FFF2D6", foreground="#65400D",
+        )
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(fill="x", pady=(8, 0))
+        tk.Label(footer, textvariable=self.status, bg=BG, fg=MUTED, anchor="w",
+                 font=("Segoe UI", 10)).pack(side="left", fill="x", expand=True)
+        self.warning_button = ttk.Button(footer, textvariable=self.warning_label, command=self.show_warnings)
+        self.warning_button.pack(side="right")
+        self.warning_label.set("Предупреждения")
+        self.warning_button.state(["disabled"])
+        self.update_edit_buttons()
+
+    @staticmethod
+    def build_roster(parent, *, selectmode="browse"):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        tree = add_tree(frame, columns=("name",), show="headings", selectmode=selectmode)
+        tree.heading("name", text="Участник", anchor="w")
+        tree.column("name", width=210, minwidth=110)
+        return tree
+
+    @staticmethod
+    def build_readonly_text(parent, *, height=5, background=WHITE, foreground=INK):
+        frame = tk.Frame(parent, bg=background)
+        frame.pack(fill="both", expand=True)
+        notes = tk.Text(frame, height=height, width=1, wrap="word", borderwidth=0, highlightthickness=0,
+                        background=background, foreground=foreground, font=("Segoe UI", 10), state="disabled")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=notes.yview)
+        notes.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        notes.pack(side="left", fill="both", expand=True)
+        return notes
+
+    @staticmethod
+    def set_readonly_text(widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+        widget.yview_moveto(0)
+
+    def set_yesterday(self):
+        self.day.set(self.yesterday().strftime("%d.%m.%Y"))
+
+    def date_changed(self, *_):
+        self.saved = None
+        self.open_button.state(["disabled"])
+        if self.data is None:
+            return
+        try:
+            day = datetime.strptime(self.day.get().strip(), "%d.%m.%Y").date()
+        except ValueError:
+            self.render(None)
+            self.status.set("Введите дату в формате ДД.ММ.ГГГГ.")
+            return
+        self.base_report = self.data.report(day)
+        self.render(self.report_with_payment_edits())
+
+    def choose_file(self):
+        if self.choose_button.instate(["disabled"]):
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="Выберите выгрузку оплат",
+                                          filetypes=[("Книга Excel", "*.xlsx")])
+        if path:
+            self.load(Path(path))
+
+    def load(self, path: Path):
+        self.source = path
+        self.confirmed.clear()
+        self.payment_edits.clear()
+        self.list_edits.clear()
+        self.base_report = None
+        self.data = None
+        self.saved = None
+        self.open_button.state(["disabled"])
+        self.render(None)
+        self.choose_button.state(["disabled"])
+        self.file_label.set(path.name)
+        self.status.set("Читаем выгрузку Excel…")
+        future = self.pool.submit(read_payments, path)
+        self.root.after(70, lambda: self.finish_load(future))
+
+    def finish_load(self, future):
+        if not future.done():
+            self.root.after(70, lambda: self.finish_load(future))
+            return
+        self.choose_button.state(["!disabled"])
+        try:
+            self.data = future.result()
+        except ImportErrorXlsx as error:
+            self.status.set(str(error))
+            messagebox.showerror("Не удалось загрузить выгрузку", str(error), parent=self.root)
+        except Exception:
+            message = "Ошибка при чтении выгрузки. Попробуйте открыть и пересохранить её в Excel."
+            self.status.set(message)
+            messagebox.showerror("Не удалось загрузить выгрузку", message, parent=self.root)
+        else:
+            self.date_changed()
+
+    def connect_crm(self):
+        if self.crm_busy:
+            return
+        if self.crm_connected:
+            self.search_crm(reopen=True)
+            return
+
+        def opened(_result):
+            self.crm_connected = True
+            self.crm_button.configure(text="Обновить amoCRM")
+            self.crm_label.set("Войдите в открытом браузере, затем нажмите «Обновить amoCRM».")
+            if self.report and self.report.count:
+                # The profile may already have a valid session from a previous launch.
+                self.search_crm()
+
+        self.crm_job("Открываем окно amoCRM…", self.browser_crm.open, opened)
+
+    def crm_job(self, status, work, on_success, *, on_error=None, quiet=False):
+        self.crm_busy = True
+        self.crm_button.state(["disabled"])
+        self.crm_label.set(status)
+        self.update_comparison_button()
+        self.update_write_button()
+        self.update_edit_buttons()
+        future = self.crm_pool.submit(work)
+
+        def finish():
+            if not future.done():
+                self.root.after(70, finish)
+                return
+            self.crm_busy = False
+            self.crm_button.state(["!disabled"])
+            try:
+                result = future.result()
+            except Exception as error:
+                if isinstance(error, CrmError):
+                    message = str(error)
+                elif isinstance(error, BrowserError):
+                    message = "Браузер прервал работу с amoCRM. Проверьте окно и обновите сверку."
+                else:
+                    message = "Не удалось обработать данные amoCRM. Обновите сверку."
+                self.crm_label.set(message)
+                if on_error:
+                    on_error()
+                if not quiet:
+                    messagebox.showerror("amoCRM", message, parent=self.root)
+            else:
+                on_success(result)
+            self.update_comparison_button()
+            self.update_write_button()
+            self.update_edit_buttons()
+
+        self.root.after(70, finish)
+
+    def search_crm(self, *, reopen=False):
+        if self.crm_busy:
+            return
+        report = self.report
+        mappings = self.mappings.copy()
+
+        def search():
+            if reopen:
+                self.browser_crm.open()
+            if report and report.count:
+                return self.browser_crm.search(report, mappings)
+            self.browser_crm.open_pipeline()
+            return CrmSnapshot(())
+
+        def loaded(snapshot):
+            if self.report is not report:
+                self.search_crm()
+                return
+            self.accept_snapshot(snapshot, report)
+            self.crm_label.set(f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}")
+
+        def failed():
+            if self.report is not report and self.report and self.report.count:
+                self.root.after_idle(self.search_crm)
+
+        self.crm_job("Ищем сделки в Воронке (ФМ)…", search, loaded, on_error=failed, quiet=True)
+
+    def accept_snapshot(self, snapshot, report, *, keep_confirmed=False):
+        self.crm_snapshot = snapshot
+        self.crm_report = report
+        self.crm = snapshot.as_crm()
+        self.associate_list_edits()
+        if not keep_confirmed:
+            self.confirmed.clear()
+        self.saved = None
+        self.open_button.state(["disabled"])
+        self.refresh_class_browser()
+
+    def update_comparison_button(self):
+        enabled = self.report is not None and self.crm is not None and not self.crm_button.instate(["disabled"])
+        self.compare_button.state(["!disabled"] if enabled else ["disabled"])
+        export_ready = self.report is not None and not self.crm_button.instate(["disabled"])
+        self.export_button.state(["!disabled"] if export_ready else ["disabled"])
+
+    def comparison(self):
+        if self.report is None or self.crm is None or self.crm_report is not self.report:
+            return None
+        crm = replace(self.crm, deals=tuple(self.edited_deal(deal) for deal in self.crm.deals))
+        result = reconcile(self.report, crm, self.mappings, require_saved_mapping=True)
+        rows = []
+        for item in result.rows:
+            person = self.confirmed.get(self.row_identity(item))
+            if person and item.deal and person in item.deal.people:
+                status = "Групповой заказ — проверить" if (item.payment.quantity or 0) > 1 else "Подтверждено менеджером"
+                item = replace(item, matched_name=person, status=status, detail="Участника выбрал менеджер")
+            rows.append(item)
+        return replace(result, rows=tuple(rows))
+
+    @staticmethod
+    def row_identity(item):
+        return item.payment.order_id, item.deal.deal_id if item.deal else ""
+
+    def show_comparison(self):
+        comparison = self.comparison()
+        if comparison is None:
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Сверка с должниками")
+        window.geometry("1070x520")
+        window.minsize(890, 360)
+        window.configure(bg=WHITE, padx=14, pady=12)
+        window.transient(self.root)
+        window.grab_set()
+        heading = ttk.Label(window)
+        heading.pack(anchor="w", pady=(0, 10))
+        actions = ttk.Frame(window)
+        actions.pack(side="bottom", fill="x", pady=(9, 0))
+        frame = ttk.Frame(window)
+        frame.pack(fill="both", expand=True)
+        columns = (
+            ("class", "Школа / класс", 235), ("name", "Имя в оплате", 165), ("amount", "Оплачено", 92),
+            ("source", "Источник", 115), ("deal", "ID сделки", 88), ("status", "Результат сверки", 295),
+        )
+        tree = add_tree(frame, columns=tuple(column[0] for column in columns), show="headings", selectmode="browse")
+        for column, label, width in columns:
+            tree.heading(column, text=label, anchor="w")
+            tree.column(column, width=width, minwidth=65, anchor="w")
+        tree.tag_configure("review", background="#FFF2D6")
+        detail = ttk.Label(actions, wraplength=950)
+        detail.pack(fill="x", pady=(0, 7))
+        items = ()
+
+        def selection():
+            selected = tree.selection()
+            return items[int(selected[0])] if selected else None
+
+        def selection_changed(_event=None):
+            item = selection()
+            assign.state(["!disabled"] if item else ["disabled"])
+            confirmable = item and item.deal and item.deal.people
+            confirm.state(["!disabled"] if confirmable else ["disabled"])
+            details = [item.deal.title if item.deal else "", item.matched_name, item.detail] if item else []
+            detail.configure(text=" · ".join(value for value in details if value))
+
+        def refresh():
+            nonlocal items
+            previous = tree.selection()
+            comparison = self.comparison()
+            items = comparison.rows
+            heading.configure(text=f"{self.report.day:%d.%m.%Y}   ·   Оплат: {len(items)}"
+                                   f"   ·   Сделок НГ: {comparison.deal_count}"
+                                   f"   ·   Проверить сделки: {len(comparison.issues)}")
+            tree.delete(*tree.get_children())
+            for index, item in enumerate(items):
+                payment = item.payment
+                label = " ".join(part for part in (payment.school, "·", payment.grade, payment.letter) if part)
+                tree.insert("", "end", iid=str(index), values=(
+                    label, payment.name, money(payment.amount), item.deal.source if item.deal else "",
+                    item.deal.deal_id if item.deal else "", item.status,
+                ), tags=() if item.status in CONFIRMED_MATCHES else ("review",))
+            if previous and tree.exists(previous[0]):
+                tree.selection_set(previous[0])
+                tree.see(previous[0])
+            selection_changed()
+
+        def confirm_name():
+            item = selection()
+            if not (item and item.deal and item.deal.people):
+                return
+
+            def apply_person(person):
+                identity = self.row_identity(item)
+                if person:
+                    self.confirmed[identity] = person
+                else:
+                    self.confirmed.pop(identity, None)
+                self.saved = None
+                self.open_button.state(["disabled"])
+                self.refresh_class_browser()
+                refresh()
+
+            self.choose_person(window, item, apply_person)
+
+        def assign_deal():
+            item = selection()
+            if item:
+                self.choose_deal(window, item, refresh)
+
+        assign = ttk.Button(actions, text="Выбрать карточку…", command=assign_deal, state="disabled")
+        assign.pack(side="left")
+        confirm = ttk.Button(actions, text="Указать участника…", command=confirm_name, state="disabled")
+        confirm.pack(side="left", padx=8)
+        ttk.Button(actions, text="Готово", command=window.destroy).pack(side="right")
+        tree.bind("<<TreeviewSelect>>", selection_changed)
+        refresh()
+
+    def choose_person(self, parent, item, apply_person):
+        picker = tk.Toplevel(parent)
+        picker.title("Участник по оплате")
+        picker.geometry("580x360")
+        picker.configure(bg=WHITE, padx=12, pady=12)
+        picker.transient(parent)
+        picker.grab_set()
+        ttk.Label(picker, text=f"Оплата: {item.payment.name} · {money(item.payment.amount)}",
+                  wraplength=540).pack(anchor="w", pady=(0, 8))
+        actions = ttk.Frame(picker)
+        actions.pack(side="bottom", fill="x", pady=(8, 0))
+        choices = self.build_roster(picker)
+        ranked = sorted(enumerate(item.deal.people), key=lambda entry: (entry[1] not in item.name_choices,
+                                                                          normalize(entry[1])))
+        for index, person in ranked:
+            choices.insert("", "end", iid=str(index), values=(person,))
+
+        def finish(person=None, save=False):
+            picker.destroy()
+            parent.grab_set()
+            if save:
+                apply_person(person)
+
+        def select_person(_event=None):
+            if choices.selection():
+                finish(item.deal.people[int(choices.selection()[0])], save=True)
+
+        ttk.Button(actions, text="Подтвердить участника", command=select_person).pack(side="left")
+        if self.row_identity(item) in self.confirmed:
+            ttk.Button(actions, text="Сбросить выбор", command=lambda: finish(save=True)).pack(side="left", padx=8)
+        ttk.Button(actions, text="Отмена", command=finish).pack(side="right")
+        picker.protocol("WM_DELETE_WINDOW", finish)
+        choices.bind("<Double-1>", select_person)
+
+    def choose_deal(self, parent, item, refresh):
+        picker = tk.Toplevel(parent)
+        picker.title("Сопоставить класс с карточкой amoCRM")
+        picker.geometry("790x380")
+        picker.configure(bg=WHITE, padx=12, pady=12)
+        picker.transient(parent)
+        picker.grab_set()
+        identity = mapping_key(item.payment)
+        ttk.Label(picker, text=f"{item.payment.school} · {item.payment.grade} {item.payment.letter}").pack(anchor="w")
+        ttk.Label(picker, text="Поиск по названию или ID сделки").pack(anchor="w", pady=(7, 0))
+        query = tk.StringVar()
+        search = ttk.Entry(picker, textvariable=query)
+        search.pack(fill="x", pady=(0, 7))
+        controls = ttk.Frame(picker)
+        controls.pack(side="bottom", fill="x", pady=(8, 0))
+        frame = ttk.Frame(picker)
+        frame.pack(fill="both", expand=True)
+        deals = add_tree(frame, columns=("title", "id"), show="headings", selectmode="browse")
+        deals.heading("title", text="Новогодняя сделка", anchor="w")
+        deals.heading("id", text="ID", anchor="w")
+        deals.column("id", width=105, stretch=False)
+
+        def close_picker():
+            picker.destroy()
+            parent.grab_set()
+
+        def filter_deals(*_):
+            needle = normalize(query.get())
+            deals.delete(*deals.get_children())
+            preferred = {deal.deal_id for deal in item.candidates}
+            ordered = sorted(self.crm.deals, key=lambda deal: (deal.deal_id not in preferred, normalize(deal.title)))
+            for deal in ordered:
+                if needle in normalize(f"{deal.title} {deal.deal_id}"):
+                    deals.insert("", "end", iid=deal.deal_id, values=(deal.title, deal.deal_id))
+
+        def save_choice(deal_id):
+            mappings = self.mappings.copy()
+            if deal_id:
+                mappings[identity] = deal_id
+            else:
+                mappings.pop(identity, None)
+            try:
+                save_mappings(self.mapping_path, mappings)
+            except OSError:
+                messagebox.showerror("Не удалось сохранить", "Не удалось записать соответствие класса.",
+                                     parent=picker)
+                return
+            self.mappings = mappings
+            self.associate_list_edits()
+            self.saved = None
+            self.open_button.state(["disabled"])
+            self.refresh_class_browser()
+            close_picker()
+            refresh()
+
+        def use_selected(_event=None):
+            if deals.selection():
+                save_choice(deals.selection()[0])
+
+        def open_selected():
+            if deals.selection():
+                webbrowser.open(f"{AMO_URL}/leads/detail/{deals.selection()[0]}")
+
+        def add_by_link():
+            if self.crm_busy:
+                return
+            value = simpledialog.askstring("Сделка amoCRM", "Введите ссылку на сделку или её ID.", parent=picker)
+            if value is None:
+                return
+            id_ = card_id(value)
+            if not id_:
+                messagebox.showerror("Сделка amoCRM", "Нужна ссылка на карточку рабочего аккаунта или её ID.",
+                                     parent=picker)
+                return
+            report = self.report
+
+            def loaded(card):
+                if self.report is report and picker.winfo_exists():
+                    self.accept_snapshot(self.crm_snapshot.with_card(card), report, keep_confirmed=True)
+                    self.crm_label.set("Карточка прочитана из amoCRM.")
+                    save_choice(card.id)
+
+            self.crm_job("Открываем выбранную карточку…", lambda: self.browser_crm.read_card(id_), loaded)
+
+        ttk.Button(controls, text="Запомнить карточку", command=use_selected).pack(side="left")
+        ttk.Button(controls, text="Открыть в браузере", command=open_selected).pack(side="left", padx=5)
+        ttk.Button(controls, text="Ввести ссылку или ID…", command=add_by_link).pack(side="left")
+        if identity in self.mappings:
+            ttk.Button(controls, text="Сбросить выбор", command=lambda: save_choice(None)).pack(side="left", padx=8)
+        ttk.Button(controls, text="Отмена", command=close_picker).pack(side="right")
+        picker.protocol("WM_DELETE_WINDOW", close_picker)
+        query.trace_add("write", filter_deals)
+        deals.bind("<Double-1>", use_selected)
+        filter_deals()
+        search.focus_set()
+
+    def render(self, report: DailyReport | None, *, sync=True):
+        self.report = report
+        if self.crm_report is not report:
+            self.crm = None
+            self.crm_snapshot = CrmSnapshot(())
+            self.confirmed.clear()
+        self.refresh_class_browser()
+        self.update_comparison_button()
+        if report is None:
+            self.subheading.set("Выберите файл Excel и дату.")
+            for variable in self.stats:
+                variable.set("—")
+            return
+
+        values = (len(report.schools), sum(len(school.classes) for school in report.schools),
+                  report.count, money(report.total))
+        for variable, value in zip(self.stats, values):
+            variable.set(value)
+        message = f"Оплаты за {report.day:%d.%m.%Y}"
+        if report.review:
+            message += f"  ·  Строк для проверки в Excel: {len(report.review)}"
+        self.status.set(message)
+        if sync and self.crm_connected and not self.crm_busy:
+            if report.count:
+                self.search_crm()
+            else:
+                self.crm_label.set("За выбранную дату нет оплат для сверки.")
+
+    def refresh_class_browser(self):
+        old_selection = self.schools.selection()
+        saved = self.selection_key(old_selection[0]) if old_selection else None
+        self.groups.clear()
+        self.current_class = self.current_key = None
+        self.crm_classes.clear()
+        self.schools.delete(*self.schools.get_children())
+        self.names.delete(*self.names.get_children())
+        self.rows_by_order.clear()
+        self.rows_by_deal.clear()
+        comparison = self.comparison()
+        if comparison:
+            self.rows_by_order.update((row.payment.order_id, row) for row in comparison.rows)
+            for row in comparison.rows:
+                if row.deal:
+                    self.rows_by_deal.setdefault(row.deal.deal_id, []).append(row)
+        self.collect_warnings(comparison)
+        self.render_rosters(None)
+        self.heading.set("Оплаты из выгрузки")
+        self.subheading.set("За эту дату подходящих оплат нет." if self.report else "Выберите файл Excel и дату.")
+        first_class = None
+        for school in self.report.schools if self.report else ():
+            node = self.schools.insert("", "end", text=school.name, values=(school.count,),
+                                       open=first_class is None, tags=("school",))
+            self.groups[node] = (school.name, school.classes)
+            for group in school.classes:
+                child = self.schools.insert(node, "end", text=group.label, values=(len(group.payments),))
+                self.groups[child] = (f"{school.name} · {group.label}", (group,))
+                if first_class is None:
+                    first_class = child
+        if self.crm and self.report:
+            self.add_crm_only_classes()
+        selected = next((node for node in (*self.groups, *self.crm_classes) if self.selection_key(node) == saved), None)
+        if node_to_show := selected or first_class:
+            self.schools.selection_set(node_to_show)
+            self.schools.focus(node_to_show)
+            self.schools.see(node_to_show)
+            self.show_selection()
+
+    def selection_key(self, node):
+        if node in self.groups:
+            return self.groups[node][0]
+        if node in self.crm_classes:
+            return self.crm_classes[node].deal_id
+        return None
+
+    def add_crm_only_classes(self):
+        associated = {row.deal.deal_id for row in self.rows_by_order.values() if row.deal}
+        associated.update(deal.deal_id for row in self.rows_by_order.values() for deal in row.candidates)
+        available = [deal for deal in self.crm.deals if deal.deal_id not in associated]
+        if not available:
+            return
+        root = self.schools.insert("", "end", text="Карточки без привязанных оплат", tags=("school",))
+        buildings = {}
+        for deal in sorted(available, key=lambda deal: (deal.school_code, normalize(deal.title))):
+            school = deal.school_code or "Другие карточки"
+            if school not in buildings:
+                buildings[school] = self.schools.insert(root, "end", text=school, tags=("school",))
+            label = deal.title.partition(":")[2].strip() or deal.title
+            node = self.schools.insert(buildings[school], "end", text=label, values=(0,))
+            self.crm_classes[node] = deal
+
+    def collect_warnings(self, comparison):
+        warnings = []
+        if self.report:
+            warnings.extend((f"{item.sheet}, строка {item.row}", str(item.reason)) for item in self.report.review)
+        if comparison:
+            warnings.extend((f"amoCRM {item.deal_id} · {item.title}", item.reason) for item in comparison.issues)
+            by_class = {}
+            for row in comparison.rows:
+                p = row.payment
+                key = ("deal", row.deal.deal_id) if row.deal else ("class", mapping_key(p))
+                by_class.setdefault(key, []).append(row)
+            for rows in by_class.values():
+                p = rows[0].payment
+                view = class_reconciliation(tuple(rows))
+                warnings.extend((f"{p.school} · {p.grade} {p.letter}", warning) for warning in view.warnings)
+        self.import_warnings = tuple(warnings)
+        self.warning_label.set(f"Предупреждения: {len(warnings)}" if warnings else "Предупреждения")
+        self.warning_button.state(["!disabled"] if warnings else ["disabled"])
+
+    def show_selection(self, _event=None):
+        selection = self.schools.selection()
+        self.current_class = self.current_key = None
+        if not selection:
+            self.render_rosters(None)
+            return
+        selected = selection[0]
+        if selected in self.crm_classes:
+            deal = self.edited_deal(self.crm_classes[selected])
+            self.current_key = self.list_key(deal.deal_id)
+            self.heading.set(deal.title.partition(":")[2].strip() or deal.title)
+            self.subheading.set("По карточке нет привязанных оплат за выбранный день.")
+            self.names.delete(*self.names.get_children())
+            self.render_rosters(class_reconciliation((), deal), unlinked=True)
+            return
+        if selected not in self.groups:
+            self.heading.set("Карточки amoCRM")
+            self.subheading.set("Выберите класс или карточку слева.")
+            self.names.delete(*self.names.get_children())
+            self.render_rosters(None)
+            return
+        title, groups = self.groups[selected]
+        count = sum(len(group.payments) for group in groups)
+        total = sum(group.total for group in groups)
+        self.heading.set(title)
+        self.subheading.set(f"Оплат: {count}  ·  {money(total)}")
+        self.names.delete(*self.names.get_children())
+        is_school = not self.schools.parent(selection[0])
+        if not is_school:
+            school_name = self.groups[self.schools.parent(selected)][0]
+            self.current_class = (school_name, groups[0])
+        for group in groups:
+            if is_school:
+                self.names.insert("", "end", values=(group.label, money(group.total), "", ""), tags=("class",))
+            for index, payment in enumerate(group.payments):
+                quantity = payment.quantity if payment.quantity is not None else ""
+                self.names.insert("", "end", iid=payment.order_id, values=(payment.name, money(payment.amount), quantity),
+                                  tags=("stripe",) if index % 2 == 0 else ())
+        if is_school:
+            self.render_rosters(None)
+        else:
+            rows = tuple(self.rows_by_order[payment.order_id] for payment in groups[0].payments
+                         if payment.order_id in self.rows_by_order)
+            deal = next((row.deal for row in rows if row.deal), None)
+            if not rows and self.crm:
+                preferred = self.mappings.get(roster_key(school_name, groups[0].label))
+                candidates = [candidate for candidate in self.crm.deals if
+                              (candidate.deal_id == preferred if preferred else
+                               (candidate.school_code, candidate.class_code) ==
+                               (payment_school_code(school_name), class_key(groups[0].label)))]
+                if len(candidates) == 1:
+                    deal = self.edited_deal(candidates[0])
+            self.current_key = (self.list_key(deal.deal_id) if deal else
+                                (self.report.day, "class", roster_key(school_name, groups[0].label)))
+            if deal:
+                rows = tuple(self.rows_by_deal.get(deal.deal_id, ()))
+            view = class_reconciliation(rows, deal)
+            self.render_rosters(view)
+            for payment in groups[0].payments:
+                row = self.rows_by_order.get(payment.order_id)
+                if row is None:
+                    continue
+                credited = (view.can_copy and row.status in CONFIRMED_MATCHES and row.matched_name in view.credited
+                            and payment.amount in TARIFFS and payment.quantity == 1)
+                self.names.set(payment.order_id, "comparison", "Зачтена" if credited else "Проверить")
+                if not credited:
+                    self.names.item(payment.order_id, tags=("review",))
+
+    def render_rosters(self, view, *, unlinked=False):
+        manual_result = self.list_edits.get((self.current_key, "result"))
+        if view and manual_result is not None:
+            view = replace(view, debtors=manual_result, can_copy=True)
+        self.class_view = view
+        self.update_edit_buttons()
+        self.update_write_button()
+        self.copy_button.state(["!disabled"] if view and view.can_copy else ["disabled"])
+        self.order_names.delete(*self.order_names.get_children())
+        self.debt_names.delete(*self.debt_names.get_children())
+        self.set_readonly_text(self.crm_debt_text, "")
+        if not view:
+            caption = "Выберите класс." if self.crm else "Подключите amoCRM и загрузите оплаты."
+            self.order_caption.configure(text=caption)
+            self.crm_debt_caption.configure(text=caption)
+            self.debt_caption.configure(text=caption)
+            self.show_class_warnings(())
+            return
+        people_on_order = self.list_edits.get((self.current_key, "order"), view.order_people)
+        if (self.current_key, "order") in self.list_edits:
+            order = f"Список изменён вручную · участников: {len(people_on_order)}"
+        elif people_on_order:
+            order = f"В задаче сделки: {len(people_on_order)}"
+        elif view.deal:
+            order = view.deal.order_issue or "Список на заказ пуст"
+        else:
+            order = "Нужно сопоставить карточку класса."
+        self.order_caption.configure(text=order)
+        if view.deal:
+            notes = view.deal.debt_notes
+            caption = (f"Исходное примечание · сделка {view.deal.deal_id}" if notes else
+                       f"Примечание «Долг» отсутствует в карточке · сделка {view.deal.deal_id}")
+            self.crm_debt_caption.configure(text=caption)
+        else:
+            self.crm_debt_caption.configure(text="Нужно сопоставить карточку класса.")
+        manual_raw = self.list_edits.get((self.current_key, "raw"))
+        if manual_raw is not None:
+            self.crm_debt_caption.configure(text="Локальный текст для сверки")
+        self.set_readonly_text(self.crm_debt_text,
+                               manual_raw if manual_raw is not None else "\n\n".join(view.deal.debt_notes) if view.deal else "")
+        if manual_result is not None:
+            debt = f"Список изменён вручную · должников: {len(view.debtors)}"
+        elif view.can_copy:
+            debt = f"Должников: {len(view.debtors)}   ·   Зачтено оплат: {len(view.credited)}"
+        elif view.deal:
+            debt = view.deal.list_issue or "Список должников недоступен."
+        else:
+            debt = "Нужно сопоставить карточку класса."
+        self.debt_caption.configure(text=debt)
+        for tree, people in ((self.order_names, people_on_order), (self.debt_names, view.debtors)):
+            for index, person in enumerate(people):
+                tree.insert("", "end", iid=str(index), values=(person,))
+        self.update_edit_buttons()
+        warnings = view.warnings
+        if unlinked:
+            warnings = ("Проверьте несопоставленные оплаты перед копированием.", *warnings)
+        self.show_class_warnings(warnings)
+
+    def update_write_button(self):
+        view = self.class_view
+        card = self.selected_crm_card()
+        enabled = not self.crm_busy and card and not card.read_error and len(card.debts) <= 1 and view.can_copy
+        self.write_debt_button.state(["!disabled"] if enabled else ["disabled"])
+        self.open_deal_button.state(["!disabled"] if not self.crm_busy and view and view.deal else ["disabled"])
+
+    def selected_crm_card(self):
+        view = self.class_view
+        if view and view.deal:
+            return next((card for card in self.crm_snapshot.cards if card.id == view.deal.deal_id), None)
+        return None
+
+    def open_selected_deal(self):
+        if self.open_deal_button.instate(["disabled"]):
+            return
+        id_ = self.class_view.deal.deal_id
+        self.crm_job("Открываем карточку…", lambda: self.browser_crm.open_card(id_),
+                     lambda _tab: self.crm_label.set("Карточка открыта в браузере."))
+
+    def write_debt(self):
+        if self.write_debt_button.instate(["disabled"]):
+            return
+        original = self.selected_crm_card()
+        text = self.class_view.clipboard_text
+        report = self.report
+
+        def prepared(result):
+            if self.report is not report:
+                self.search_crm()
+                return
+            if not result.prepared:
+                self.accept_snapshot(self.crm_snapshot.with_card(result.card), report, keep_confirmed=True)
+                messagebox.showwarning("Проверьте список должников", result.message, parent=self.root)
+            self.crm_label.set(result.message)
+
+        self.crm_job("Открываем редактор примечания в amoCRM…",
+                     lambda: self.browser_crm.prepare_debt(original, text), prepared)
+
+    def payment_key(self):
+        school, group = self.current_class
+        return self.report.day, school, group.label
+
+    def report_with_payment_edits(self):
+        report = self.base_report
+        schools = tuple(replace(school, classes=tuple(
+            replace(group, payments=self.payment_edits.get((report.day, school.name, group.label), group.payments))
+            for group in school.classes
+        )) for school in report.schools)
+        return replace(report, schools=schools)
+
+    def apply_payment_edits(self):
+        report = self.report_with_payment_edits()
+        if self.crm is not None:
+            self.crm_report = report
+        self.saved = None
+        self.open_button.state(["disabled"])
+        self.render(report, sync=False)
+        self.status.set("Оплаты изменены для текущего отчёта. Сверка пересчитана.")
+
+    def edit_payment(self, *, add=False):
+        if not self.current_class or self.crm_busy:
+            return
+        school, group = self.current_class
+        selected = self.names.selection()
+        payment = next((p for p in group.payments if selected and p.order_id == selected[0]), None)
+        if not add and payment is None:
+            return
+        values = PaymentDialog(self.root, None if add else payment).result
+        if values is None:
+            return
+        name, amount, quantity = values
+        if add:
+            source_school = next(item for item in self.base_report.schools if item.name == school)
+            template = next(item for item in source_school.classes if item.label == group.label).payments[0]
+            updated = replace(template, order_id=f"manual-{uuid4().hex}", name=name, amount=amount, quantity=quantity)
+            payments = (*group.payments, updated)
+        else:
+            updated = replace(payment, name=name, amount=amount, quantity=quantity)
+            payments = tuple(updated if p.order_id == payment.order_id else p for p in group.payments)
+            self.confirmed = {key: value for key, value in self.confirmed.items() if key[0] != payment.order_id}
+        self.payment_edits[self.payment_key()] = payments
+        self.apply_payment_edits()
+
+    def delete_payment(self):
+        if self.delete_payment_button.instate(["disabled"]):
+            return
+        id_ = self.names.selection()[0]
+        _, group = self.current_class
+        self.payment_edits[self.payment_key()] = tuple(p for p in group.payments if p.order_id != id_)
+        self.confirmed = {key: value for key, value in self.confirmed.items() if key[0] != id_}
+        self.apply_payment_edits()
+
+    def reset_payments(self):
+        if self.reset_payments_button.instate(["disabled"]):
+            return
+        self.payment_edits.pop(self.payment_key(), None)
+        self.apply_payment_edits()
+
+    def list_key(self, deal_id):
+        return self.report.day, "deal", deal_id
+
+    def associate_list_edits(self):
+        if self.report is None or self.crm is None or not self.list_edits:
+            return
+        comparison = reconcile(self.report, self.crm, self.mappings, require_saved_mapping=True)
+        for row in comparison.rows:
+            if not row.deal:
+                continue
+            source = (self.report.day, "class", mapping_key(row.payment))
+            target = self.list_key(row.deal.deal_id)
+            for section in ("order", "raw", "result"):
+                if (source, section) in self.list_edits:
+                    self.list_edits.setdefault((target, section), self.list_edits.pop((source, section)))
+
+    def edited_deal(self, deal):
+        key = self.list_key(deal.deal_id)
+        order = self.list_edits.get((key, "order"))
+        raw = self.list_edits.get((key, "raw"))
+        if order is not None:
+            deal = replace(deal, order_people=order, order_issue="")
+            if deal.source != "Долг" and not deal.debt_notes:
+                deal = replace(deal, source="Список на заказ", people=order, list_issue="")
+        if raw is not None:
+            note = raw if DEBT.match(raw) else f"Долг:\n{raw}" if raw else "Долг: нет"
+            source, people, issue, _, _ = pick_lists([note], deal.class_code)
+            deal = replace(deal, source=source, people=people, list_issue=issue, debt_notes=(note,))
+        return deal
+
+    def edit_list(self, section):
+        if self.list_buttons[section].instate(["disabled"]):
+            return
+        key = self.current_key, section
+        titles = {"order": "Список на заказ", "raw": "Долг из amoCRM", "result": "Должники после сверки"}
+        if section == "raw":
+            initial = self.crm_debt_text.get("1.0", "end-1c")
+        else:
+            tree = self.order_names if section == "order" else self.debt_names
+            initial = "\n".join(str(tree.set(row, "name")) for row in tree.get_children())
+        edited = ListDialog(self.root, titles[section], initial, raw=section == "raw",
+                            can_reset=key in self.list_edits).result
+        if edited is None:
+            return
+        applied, text = edited
+        if applied:
+            self.list_edits[key] = text if section == "raw" else tuple(
+                name for line in text.splitlines() if (name := NUMBERED.sub("", line.strip()).strip())
+            )
+        else:
+            self.list_edits.pop(key, None)
+        self.saved = None
+        self.open_button.state(["disabled"])
+        self.refresh_class_browser()
+        self.status.set("Изменения списка применены в «Оплати».")
+
+    def update_edit_buttons(self):
+        active = self.current_class is not None and not self.crm_busy
+        has_row = active and bool(self.names.selection())
+        can_reset = active and self.payment_key() in self.payment_edits
+        for button, enabled in ((self.add_payment_button, active), (self.edit_payment_button, has_row),
+                                (self.delete_payment_button, has_row), (self.reset_payments_button, can_reset)):
+            button.state(["!disabled"] if enabled else ["disabled"])
+        for button in self.list_buttons.values():
+            button.state(["!disabled"] if self.current_key and not self.crm_busy else ["disabled"])
+        can_remove = (self.current_key and not self.crm_busy and self.class_view and self.class_view.can_copy
+                      and bool(self.debt_names.selection()))
+        self.remove_debtors_button.state(["!disabled"] if can_remove else ["disabled"])
+
+    def remove_debtors(self, _event=None):
+        if self.remove_debtors_button.instate(["disabled"]) or self.class_view is None:
+            return "break"
+        selected = {int(row) for row in self.debt_names.selection()}
+        remaining = tuple(name for index, name in enumerate(self.class_view.debtors) if index not in selected)
+        self.list_edits[(self.current_key, "result")] = remaining
+        self.render_rosters(self.class_view)
+        if remaining:
+            row = str(min(min(selected), len(remaining) - 1))
+            self.debt_names.selection_set(row)
+            self.debt_names.focus(row)
+            self.debt_names.see(row)
+        self.status.set(f"Исключено из итогового списка: {len(selected)}.")
+        return "break"
+
+    def show_class_warnings(self, warnings):
+        self.set_readonly_text(self.class_warnings_text, "\n".join(f"• {reason}" for reason in warnings))
+        if not warnings:
+            self.class_warnings_frame.pack_forget()
+            return
+        self.class_warnings_title.configure(text=f"Предупреждения по классу · {len(warnings)}")
+        self.class_warnings_text.configure(height=min(4, max(2, len(warnings))))
+        self.class_warnings_frame.pack(side="bottom", fill="x", before=self.tabs, pady=(8, 0))
+
+    def copy_debtors(self):
+        if not self.class_view or not self.class_view.can_copy:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.class_view.clipboard_text)
+        self.root.update_idletasks()
+        self.status.set(f"Список должников скопирован · участников: {len(self.class_view.debtors)}")
+
+    def show_warnings(self):
+        if not self.import_warnings:
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Предупреждения по оплатам и сделкам")
+        window.geometry("1060x460")
+        window.transient(self.root)
+        frame = ttk.Frame(window, padding=10)
+        frame.pack(fill="both", expand=True)
+        tree = add_tree(frame, columns=("location", "reason"), show="headings")
+        tree.heading("location", text="Где проверить", anchor="w")
+        tree.heading("reason", text="Что произошло", anchor="w")
+        tree.column("location", width=430)
+        tree.column("reason", width=575)
+        for location, reason in self.import_warnings:
+            tree.insert("", "end", values=(location, reason))
+
+    def export(self):
+        if self.report is None or self.crm_button.instate(["disabled"]):
+            return
+        filename = filedialog.asksaveasfilename(
+            parent=self.root, title="Сохранить отчёт Excel", defaultextension=".xlsx",
+            filetypes=[("Книга Excel", "*.xlsx")],
+            initialfile=f"Оплаты — {self.report.day:%Y-%m-%d}.xlsx",
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        try:
+            source = self.source
+            if source and (path.resolve() == source.resolve() or
+                           (path.exists() and source.exists() and path.samefile(source))):
+                messagebox.showerror("Выберите другой файл", "Сохраните отчёт отдельно от выгрузки оплат.",
+                                     parent=self.root)
+                return
+            save_report(self.report, path, self.comparison())
+        except PermissionError:
+            messagebox.showerror("Не удалось сохранить", "Закройте отчёт в Excel или выберите другую папку.",
+                                 parent=self.root)
+        except (OSError, ValueError):
+            messagebox.showerror("Не удалось сохранить", "Проверьте имя файла и доступ к папке.",
+                                 parent=self.root)
+        else:
+            self.saved = path
+            self.open_button.state(["!disabled"])
+            self.status.set(f"Отчёт сохранён: {path.name}")
+
+    def open_report(self):
+        if self.saved is not None:
+            try:
+                os.startfile(self.saved)
+            except OSError:
+                messagebox.showerror("Не удалось открыть", "Проверьте, что файл доступен и Excel установлен.",
+                                     parent=self.root)
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.browser_crm.stop.set()
+        self.crm_pool.submit(self.browser_crm.close)
+        self.crm_pool.shutdown(wait=False)
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        ctypes.windll.user32.SetProcessDPIAware()
+    root = tk.Tk()
+    file_to_open = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    PaymentsApp(root, file_to_open)
+    root.mainloop()

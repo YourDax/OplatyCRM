@@ -1,0 +1,463 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event
+from urllib.parse import urlencode, urlsplit
+
+from playwright.sync_api import Error as BrowserError, sync_playwright
+
+from crm_order import feed_order_blocks, order_task_blocks
+from reconciliation import (
+    DEBT, PREFIX, CrmFile, Deal, DealIssue, class_key, deal_key,
+    mapping_key, normalize, parse_people, payment_school_code, pick_lists, select_note_list,
+)
+
+
+AMO_URL = "https://fmaniaamo.amocrm.ru"
+PIPELINE = "Воронка (ФМ)"
+CARD_PATH = re.compile(r"/leads/detail/(\d+)/?")
+NOTE_EDITOR = 'textarea:visible, [contenteditable="true"]:visible'
+NOTE_MODE = re.compile(r"^\s*Примечание[ \t]*(?:[:：]|\r?\n|$)", re.I)
+NOTE_COMPOSER = ".feed-compose, .notes-wrapper .feed-compose__inner"
+# Playwright's browser-side regular expressions use ASCII word boundaries.
+ORDER_HEADING_LOCATOR = re.compile(r"(?:внести|оформить)\s+заказ|список\s+(?:на|для)\s+заказ", re.I)
+
+
+class CrmError(RuntimeError):
+    pass
+
+
+class CrmHttpError(CrmError):
+    def __init__(self, status):
+        self.status = status
+        message = {
+            401: "Сессия amoCRM недоступна. Проверьте вход в браузере.",
+            403: "amoCRM отказала в доступе. Проверьте права на карточку и примечание.",
+            404: "Карточка или примечание недоступны.",
+        }.get(status, f"amoCRM вернула ошибку {status}.")
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class Note:
+    id: str
+    text: str
+    updated_at: int
+
+
+@dataclass(frozen=True)
+class Card:
+    id: str
+    title: str
+    notes: tuple[Note, ...]
+    read_error: str = ""
+    order_tasks: tuple[str, ...] = ()
+    order_error: str = ""
+
+    @property
+    def debts(self):
+        return tuple(note for note in self.notes if DEBT.match(note.text))
+
+    def as_deal(self):
+        code, grade = deal_key(self.title)
+        task_lists = [parse_people(task.splitlines()[1:]) for task in self.order_tasks]
+        roster, roster_issue = select_note_list(task_lists, "Список на заказ")
+        if self.order_error:
+            roster_issue = self.order_error
+        elif not task_lists:
+            roster_issue = "В задачах сделки не найден список на заказ"
+        elif roster_issue == "Найдено несколько разных списков":
+            roster_issue = "В задачах найдены разные списки на заказ"
+        elif not roster and not roster_issue:
+            roster_issue = "В задаче заказа нет участников"
+        debts = self.debts
+        if debts:
+            source, people, issue, _, _ = pick_lists([note.text for note in debts], grade)
+            if len(debts) > 1:
+                issue = "В карточке несколько примечаний «Долг»"
+        else:
+            source, people, issue = ("Список на заказ" if roster else ""), roster, roster_issue
+        issue = self.read_error or issue
+        return Deal(self.id, self.title, code, grade, source, people, issue, roster,
+                    roster_issue, tuple(note.text for note in debts))
+
+
+@dataclass(frozen=True)
+class CrmSnapshot:
+    cards: tuple[Card, ...]
+    issues: tuple[DealIssue, ...] = ()
+
+    def as_crm(self):
+        return CrmFile(tuple(card.as_deal() for card in self.cards), self.issues)
+
+    def with_card(self, card):
+        return CrmSnapshot(tuple(old for old in self.cards if old.id != card.id) + (card,),
+                           self.issues)
+
+
+@dataclass(frozen=True)
+class DraftResult:
+    card: Card
+    message: str
+    prepared: bool
+
+
+def card_id(value: str, origin: str = AMO_URL) -> str:
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        return value
+    parsed = urlsplit(value)
+    match = CARD_PATH.fullmatch(parsed.path)
+    if match and (parsed.scheme, parsed.netloc) == (urlsplit(origin).scheme, urlsplit(origin).netloc):
+        return match[1]
+    return ""
+
+
+def is_new_year(lead):
+    return bool(PREFIX.match(lead.get("name", "").strip())) and any(
+        normalize(tag.get("name")) == "нг" for tag in (lead.get("_embedded", {}).get("tags") or ())
+    )
+
+
+class BrowserCrm:
+    """Keep Playwright and its persistent profile on one worker thread."""
+
+    def __init__(self, profile: Path, origin: str = AMO_URL):
+        self.profile = profile
+        self.origin = origin
+        self.stop = Event()
+        self.driver = None
+        self.context = None
+        self.page = None
+        self.pipeline_id = ""
+
+    def close(self):
+        try:
+            if self.context is not None:
+                self.context.close()
+        except BrowserError:
+            # The user may have closed the browser window before shutdown.
+            pass
+        finally:
+            if self.driver is not None:
+                self.driver.stop()
+            self.page = self.context = self.driver = None
+            self.pipeline_id = ""
+
+    def check_stop(self):
+        if self.stop.is_set():
+            raise CrmError("Операция amoCRM остановлена.")
+
+    def open(self, *, dashboard=True):
+        self.check_stop()
+        if self.context is not None and (self.page is None or self.page.is_closed()):
+            try:
+                self.page = self.context.new_page()
+                self.page.set_default_timeout(10000)
+            except BrowserError:
+                self.close()
+        if self.page is None or self.page.is_closed():
+            self.close()
+            self.driver = sync_playwright().start()
+            for channel in ("msedge", "chrome"):
+                try:
+                    self.context = self.driver.chromium.launch_persistent_context(
+                        str(self.profile / channel), channel=channel, headless=False,
+                        no_viewport=True, timeout=10000,
+                    )
+                except BrowserError:
+                    continue
+                break
+            if self.context is None:
+                self.close()
+                raise CrmError("Не удалось открыть Edge или Chrome. Закройте другое окно «Оплати» или проверьте установку браузера.")
+            self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+            self.page.set_default_timeout(10000)
+        if not dashboard:
+            return
+        try:
+            self.navigate("/dashboard/")
+        except CrmHttpError as error:
+            if error.status not in (401, 403):
+                raise
+            # amoCRM serves the sign-in form along with an unauthorized status.
+
+    def navigate(self, path):
+        self.check_stop()
+        if self.page is None or self.page.is_closed():
+            raise CrmError("Окно amoCRM закрыто. Нажмите «Подключить amoCRM…».")
+        response = self.page.goto(self.origin + path, wait_until="domcontentloaded")
+        if response and response.status >= 400:
+            raise CrmHttpError(response.status)
+
+    def request(self, path):
+        self.check_stop()
+        if self.page is None or self.page.is_closed():
+            raise CrmError("Окно amoCRM закрыто. Подключитесь снова.")
+        page_url = urlsplit(self.page.url)
+        origin_url = urlsplit(self.origin)
+        if (page_url.scheme, page_url.netloc) != (origin_url.scheme, origin_url.netloc):
+            raise CrmError("Войдите в рабочий аккаунт amoCRM в открытом браузере.")
+        result = self.page.evaluate("""async (path) => {
+            const headers = {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
+            const response = await fetch(path, {headers, credentials: 'same-origin',
+                signal: AbortSignal.timeout(12000)});
+            if (response.status === 204) return [204, null];
+            const contentType = response.headers.get('Content-Type') || '';
+            return [response.status, contentType.includes('json') ? await response.json() : null];
+        }""", path)
+        status, data = result
+        if status >= 400:
+            raise CrmHttpError(status)
+        if status != 204 and not isinstance(data, dict):
+            raise CrmError("Нет доступа к данным через браузерную сессию. Проверьте вход в amoCRM.")
+        return data
+
+    def pages(self, path, key, **params):
+        page_number = 1
+        while True:
+            query = urlencode({**params, "page": page_number, "limit": 250})
+            data = self.request(f"{path}?{query}")
+            if data is None:
+                return
+            embedded = data.get("_embedded", {}).get(key)
+            if not isinstance(embedded, list):
+                raise CrmError("amoCRM вернула неполный список. Обновите сверку.")
+            yield from embedded
+            if not data.get("_links", {}).get("next"):
+                return
+            page_number += 1
+
+    def open_pipeline(self):
+        if not self.pipeline_id:
+            result = self.request("/api/v4/leads/pipelines")
+            pipelines = (result or {}).get("_embedded", {}).get("pipelines", ())
+            matches = [str(pipe["id"]) for pipe in pipelines if normalize(pipe["name"]) == normalize(PIPELINE)]
+            if len(matches) != 1:
+                raise CrmError(f"В аккаунте не удалось однозначно найти «{PIPELINE}».")
+            self.pipeline_id = matches[0]
+        self.navigate(f"/leads/list/pipeline/{self.pipeline_id}")
+
+    def allowed(self, lead):
+        return bool(lead and str(lead.get("pipeline_id")) == self.pipeline_id and is_new_year(lead))
+
+    def read_card(self, id_, *, opened=False):
+        if not self.pipeline_id:
+            self.open_pipeline()
+            opened = False
+        if not opened:
+            self.navigate(f"/leads/detail/{id_}")
+        if card_id(self.page.url, self.origin) != id_:
+            raise CrmError("amoCRM не открыла выбранную карточку.")
+        lead = self.request(f"/api/v4/leads/{id_}")
+        if not self.allowed(lead) or str(lead["id"]) != id_:
+            raise CrmError("Карточка должна быть в Воронке (ФМ) с префиксом и тегом «НГ».")
+        notes = {}
+        for data in self.pages(f"/api/v4/leads/{id_}/notes", "notes"):
+            if str(data.get("entity_id")) != id_:
+                raise CrmError("amoCRM вернула примечание другой карточки.")
+            if data.get("note_type") == "common":
+                text = (data.get("params") or {}).get("text")
+                if not isinstance(text, str) or data.get("id") is None:
+                    raise CrmError("Не удалось полностью прочитать текстовое примечание.")
+                note = Note(str(data["id"]), text.replace("\r\n", "\n"), data.get("updated_at", 0))
+                if note.id in notes and notes[note.id] != note:
+                    raise CrmError("Лента карточки изменилась во время чтения. Обновите сверку.")
+                notes[note.id] = note
+        order_tasks = self.read_order_tasks(id_)
+        return Card(id_, lead["name"], tuple(sorted(notes.values(), key=lambda note: note.id)), **order_tasks)
+
+    def read_order_tasks(self, id_):
+        order_tasks = set()
+        order_error = ""
+        try:
+            tasks = self.pages("/api/v4/tasks", "tasks",
+                               **{"filter[entity_type]": "leads", "filter[entity_id]": id_})
+            for task in tasks:
+                if str(task.get("entity_id")) != id_ or task.get("entity_type") != "leads":
+                    continue
+                result = task.get("result")
+                result_text = result.get("text") if isinstance(result, dict) else ""
+                order_tasks.update(order_task_blocks(task.get("text"), result_text))
+        except CrmError as error:
+            order_error = f"Не удалось прочитать задачи сделки. {error}"
+        complete = []
+        for task in order_tasks:
+            people = parse_people(task.splitlines()[1:])
+            if people.people and not people.unrecognized:
+                complete.append(task)
+        if not complete or order_error:
+            feed_tasks = self.read_order_from_feed()
+            if feed_tasks:
+                order_tasks = set(feed_tasks)
+                order_error = ""
+        return {"order_tasks": tuple(sorted(order_tasks)), "order_error": order_error}
+
+    def read_order_from_feed(self):
+        heading = self.page.get_by_text(ORDER_HEADING_LOCATOR)
+        try:
+            heading.first.wait_for(timeout=2500)
+        except BrowserError:
+            return ()
+        # The completed task's result can be visible in the card even when it is absent from the task response.
+        text = self.page.locator("body").inner_text()
+        blocks = feed_order_blocks(text)
+        if blocks:
+            return blocks
+        # innerText can omit the numbers generated by HTML ordered lists.
+        lists = heading.evaluate_all(r"""elements => elements.flatMap(heading => {
+            if (!heading.getClientRects().length) return [];
+            let block = heading;
+            for (let depth = 0; block && depth < 6; depth++, block = block.parentElement) {
+                if (block === document.body || block === document.documentElement) break;
+                const lists = [...block.querySelectorAll('ol')].filter(list =>
+                    list.getClientRects().length &&
+                    (heading.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING));
+                if (!lists.length) continue;
+                return lists.map(list => [...list.children].filter(row => row.matches('li') && row.getClientRects().length)
+                    .map((row, index) => String(index + 1) + '. ' + row.innerText.trim()).join('\n'));
+            }
+            return [];
+        })""")
+        return tuple(block for roster in lists for block in feed_order_blocks(f"Внести заказ\n{roster}"))
+
+    def search(self, report, mappings):
+        self.open_pipeline()
+        headers = {}
+        issues = []
+        mapped = set()
+        for school in report.schools:
+            school_code = payment_school_code(school.name)
+            grades = {class_key(group.label) for group in school.classes} - {""}
+            mapped.update(mappings[mapping_key(group.payments[0])]
+                          for group in school.classes if group.payments
+                          and mapping_key(group.payments[0]) in mappings)
+            if not school_code or not grades:
+                continue
+            term = f"НГ {school_code} {next(iter(grades))}" if len(grades) == 1 else school_code
+            self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{urlencode({'skip_filter': 'Y', 'term': term})}")
+            for lead in self.pages("/api/v4/leads", "leads", query=school_code):
+                if not self.allowed(lead):
+                    continue
+                code, grade = deal_key(lead["name"])
+                if code == school_code and grade in grades:
+                    headers[str(lead["id"])] = lead["name"]
+        cards = []
+        for id_ in sorted(headers.keys() | mapped):
+            self.check_stop()
+            try:
+                cards.append(self.read_card(id_))
+            except CrmError as error:
+                if id_ in headers:
+                    cards.append(Card(id_, headers[id_], (), str(error)))
+                issues.append(DealIssue(id_, headers.get(id_, ""), str(error)))
+        return CrmSnapshot(tuple(cards), tuple(issues))
+
+    def open_card(self, id_):
+        self.check_stop()
+        if not re.fullmatch(r"[0-9]+", id_):
+            raise CrmError("Некорректный ID сделки.")
+        if self.page is None or self.page.is_closed():
+            self.open(dashboard=False)
+        tab = self.context.new_page()
+        tab.set_default_timeout(10000)
+        tab.goto(f"{self.origin}/leads/detail/{id_}", wait_until="domcontentloaded")
+        tab.bring_to_front()
+        return tab
+
+    def prepare_debt(self, original, text):
+        tab = self.open_card(original.id)
+        lookup_page, self.page = self.page, tab
+        try:
+            current = self.read_card(original.id, opened=True)
+            if current != original:
+                return DraftResult(current, "Карточка изменилась. Проверьте новый список перед заполнением.", False)
+            if len(current.debts) > 1:
+                raise CrmError("В карточке несколько примечаний «Долг». Выберите нужное в браузере.")
+            if current.debts:
+                editor = self.edit_note(tab, current.debts[0])
+            else:
+                editor = self.new_note_editor(tab)
+            self.check_stop()
+            if card_id(tab.url, self.origin) != original.id:
+                raise CrmError("Открыта другая карточка. Черновик не заполнен.")
+            # Fill the editor only. Saving or adding the note is a user action.
+            editor.fill(text)
+            actual = editor.evaluate("(element) => element.value ?? element.innerText")
+            if actual.replace("\r\n", "\n").strip() != text.strip():
+                raise CrmError("Проверьте текст в открытом редакторе amoCRM перед сохранением.")
+            tab.bring_to_front()
+            return DraftResult(current, "Черновик заполнен. Проверьте его и сохраните в браузере.", True)
+        finally:
+            self.page = lookup_page
+
+    @staticmethod
+    def new_note_editor(tab):
+        composer = tab.locator(NOTE_COMPOSER).locator("visible=true").first
+        composer.wait_for()
+        if not NOTE_MODE.match(composer.inner_text()):
+            switcher = composer.locator('.feed-compose-switcher, [class*="switcher"]').locator("visible=true").first
+            if not switcher.count():
+                raise CrmError("Не удалось открыть режим «Примечание» в карточке.")
+            switcher.click()
+            option = tab.get_by_text("Примечание", exact=True).locator("visible=true")
+            if option.count() != 1:
+                raise CrmError("Выберите режим «Примечание» в открытой карточке.")
+            option.click()
+        if not NOTE_MODE.match(composer.inner_text()):
+            raise CrmError("Поле ввода должно быть в режиме «Примечание».")
+        editor = composer.locator(NOTE_EDITOR)
+        if editor.count() != 1:
+            raise CrmError("Не удалось однозначно определить поле нового примечания.")
+        return editor
+
+    @staticmethod
+    def edit_note(tab, note):
+        # Match the saved note ID to avoid opening the action menu of another note.
+        if not re.fullmatch(r"[0-9]+", note.id):
+            raise CrmError("Некорректный ID примечания.")
+        note_box = tab.locator(
+            f'[data-note-id="{note.id}"], [data-id="{note.id}"][class*="note"], '
+            f'#note_{note.id}, #note-{note.id}'
+        ).locator("visible=true")
+        try:
+            note_box.first.wait_for(timeout=3000)
+        except BrowserError as error:
+            text = tab.get_by_text(note.text, exact=True).locator("visible=true")
+            if text.count() != 1:
+                raise CrmError("Примечание «Долг» не найдено в видимой ленте. Карточка открыта для ручной правки.") from error
+            note_box = text.locator("xpath=ancestor-or-self::*[contains(@class, 'feed-note') and "
+                                    "not(contains(@class, 'feed-note__text') or contains(@class, 'feed-note__body'))][1]")
+        if note_box.count() != 1 or normalize(note.text) not in normalize(note_box.inner_text()):
+            raise CrmError("Не удалось однозначно найти исходное примечание в ленте карточки.")
+        edit_name = re.compile(r"^Редактировать(?: примечание)?$", re.I)
+        note_box.hover()
+        edit = note_box.get_by_text(edit_name).locator("visible=true")
+        if not edit.count():
+            edit = note_box.get_by_role("button", name=edit_name)
+        if not edit.count():
+            menu = note_box.locator(
+                'button[aria-label*="Действия"], button[aria-label*="Ещё"], '
+                '[class*="note__menu"], [class*="note__actions"], [class*="note__controls"], '
+                '[class*="note-item__actions"], [class*="note-more"]'
+            ).locator("visible=true")
+            if menu.count() != 1:
+                raise CrmError("Не удалось открыть меню этого примечания. Проверьте право на редактирование.")
+            menu.click()
+            edit = tab.get_by_text(edit_name).locator("visible=true")
+        if edit.count() != 1:
+            raise CrmError("Команда редактирования этого примечания недоступна.")
+        edit.click()
+        editor = note_box.locator(NOTE_EDITOR)
+        try:
+            editor.first.wait_for(timeout=3000)
+        except BrowserError as error:
+            raise CrmError("Редактор «Долг» не открылся. Карточка открыта для ручной правки.") from error
+        if editor.count() != 1:
+            raise CrmError("Не удалось однозначно определить редактор примечания.")
+        actual = editor.evaluate("(element) => element.value ?? element.innerText")
+        if normalize(actual) != normalize(note.text):
+            raise CrmError("Открытый редактор содержит другой текст. Черновик не заполнен.")
+        return editor

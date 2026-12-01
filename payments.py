@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from zipfile import BadZipFile
+
+from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
+
+
+TARIFFS = (1300, 1400, 1500, 1600)
+REQUIRED = (
+    "школа", "класс", "класс_буква", "name", "orderid",
+    "price", "currency", "payment status", "sent",
+)
+PRODUCT_LINE = re.compile(r"(\d+)\s*[xх×]\s*\d+(?:[.,]\d+)?\s*=", re.IGNORECASE)
+
+
+class ImportErrorXlsx(ValueError):
+    pass
+
+
+def clean(value: object) -> str:
+    return " ".join(str(value).split()) if value is not None else ""
+
+
+def key(value: object) -> str:
+    return clean(value).casefold()
+
+
+def parse_date(value: object) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = clean(value)
+    if re.fullmatch(r"\d{2}\.\d{2}\.\d{4}(?: \d{2}:\d{2}(?::\d{2})?)?", text):
+        return datetime.strptime(text.split()[0], "%d.%m.%Y").date()
+    return datetime.fromisoformat(text).date()
+
+
+def parse_amount(value: object) -> Decimal:
+    try:
+        amount = Decimal(clean(value).replace(" ", "").replace(",", "."))
+        if amount.is_finite():
+            return amount
+    except InvalidOperation:
+        pass
+    raise ValueError("Некорректная сумма")
+
+
+def eligible(amount: Decimal) -> bool:
+    return (
+        amount.is_finite()
+        and amount > 0
+        and amount == amount.to_integral_value()
+        and any(amount == tariff // 2 or int(amount) % tariff == 0 for tariff in TARIFFS)
+    )
+
+
+@dataclass(frozen=True)
+class Payment:
+    school: str
+    grade: str
+    letter: str
+    name: str
+    amount: int
+    quantity: int | None
+    order_id: str
+
+    @property
+    def surname(self) -> str:
+        return self.name.split()[0]
+
+
+@dataclass(frozen=True)
+class SourceRow:
+    sheet: str
+    row: int
+    order_id: str
+    day: date
+    payment: Payment | None
+    signature: tuple
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class Review:
+    sheet: str
+    row: int
+    order_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ClassPayments:
+    label: str
+    payments: tuple[Payment, ...]
+
+    @property
+    def total(self) -> int:
+        return sum(payment.amount for payment in self.payments)
+
+
+@dataclass(frozen=True)
+class SchoolPayments:
+    name: str
+    classes: tuple[ClassPayments, ...]
+
+    @property
+    def count(self) -> int:
+        return sum(len(group.payments) for group in self.classes)
+
+    @property
+    def total(self) -> int:
+        return sum(group.total for group in self.classes)
+
+
+@dataclass(frozen=True)
+class DailyReport:
+    day: date
+    schools: tuple[SchoolPayments, ...]
+    review: tuple[Review, ...]
+
+    @property
+    def count(self) -> int:
+        return sum(school.count for school in self.schools)
+
+    @property
+    def total(self) -> int:
+        return sum(school.total for school in self.schools)
+
+
+@dataclass(frozen=True)
+class PaymentFile:
+    orders: dict[str, list[SourceRow]]
+    dated_review: tuple[tuple[date | None, Review], ...]
+
+    def report(self, day: date) -> DailyReport:
+        groups = defaultdict(lambda: defaultdict(list))
+        review = [issue for row_day, issue in self.dated_review if row_day in (None, day)]
+        for rows in self.orders.values():
+            selected = [row for row in rows if row.day == day and (row.payment or row.error)]
+            if not selected:
+                continue
+            row = selected[0]
+            if any(other.signature != row.signature for other in rows):
+                review.extend(
+                    Review(other.sheet, other.row, other.order_id, "Заказы с этим orderid расходятся")
+                    for other in rows
+                )
+            elif row.error:
+                review.append(Review(row.sheet, row.row, row.order_id, row.error))
+            else:
+                payment = row.payment
+                groups[key(payment.school)][key(payment.grade), key(payment.letter)].append(payment)
+
+        schools = []
+        for school_key in sorted(groups):
+            classes = groups[school_key]
+            name = next(iter(classes.values()))[0].school
+            class_groups = []
+            for class_key in sorted(classes, key=lambda pair: (natural_key(pair[0]), natural_key(pair[1]))):
+                entries = classes[class_key]
+                first = entries[0]
+                label = " ".join(part for part in (first.grade, first.letter) if part)
+                ordered = sorted(entries, key=lambda p: (key(p.surname), key(p.name), p.order_id))
+                class_groups.append(ClassPayments(label, tuple(ordered)))
+            schools.append(SchoolPayments(name, tuple(class_groups)))
+        return DailyReport(day, tuple(schools), tuple(sorted(review, key=lambda r: (r.sheet, r.row))))
+
+
+def natural_key(text: str) -> tuple:
+    return tuple(int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", text))
+
+
+def read_payments(path: Path) -> PaymentFile:
+    try:
+        workbook = load_workbook(path, read_only=True, data_only=True)
+    except (OSError, BadZipFile, InvalidFileException, KeyError, ValueError) as error:
+        raise ImportErrorXlsx("Не удалось открыть файл Excel. Проверьте, что это исправный .xlsx.") from error
+
+    orders = defaultdict(list)
+    review = []
+    matched = False
+    closest = set()
+    try:
+        for sheet in workbook.worksheets:
+            sheet.reset_dimensions()
+            rows = iter(sheet.values)
+            columns = {key(value): i for i, value in enumerate(next(rows, ())) if clean(value)}
+            if len(set(REQUIRED) & columns.keys()) > len(closest):
+                closest = set(REQUIRED) & columns.keys()
+            if not all(name in columns for name in REQUIRED):
+                continue
+            matched = True
+            for index, row in enumerate(rows, 2):
+                if all(value is None for value in row):
+                    continue
+                fields = {name: row[i] for name, i in columns.items() if i < len(row)}
+                read_row(fields, sheet.title, index, orders, review)
+    except (OSError, BadZipFile, KeyError, ValueError) as error:
+        raise ImportErrorXlsx("Не удалось прочитать данные из книги Excel.") from error
+    finally:
+        workbook.close()
+    if not matched:
+        missing = ", ".join(name for name in REQUIRED if name not in closest)
+        raise ImportErrorXlsx(f"В первой строке листа не найдены обязательные колонки: {missing}.")
+    return PaymentFile(dict(orders), tuple(review))
+
+
+def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list) -> None:
+    order_id = clean(fields.get("orderid"))
+    status = key(fields.get("payment status"))
+    currency = key(fields.get("currency"))
+    school, grade, letter, name = (clean(fields.get(column)) for column in REQUIRED[:4])
+    products = clean(fields.get("products"))
+    try:
+        day = parse_date(fields.get("sent"))
+    except ValueError:
+        if status in ("paid", "") and currency in ("rub", ""):
+            review.append((None, Review(sheet, index, order_id, "Не удалось прочитать дату sent")))
+        return
+
+    try:
+        amount = parse_amount(fields.get("price"))
+    except ValueError:
+        amount = None
+
+    error = ""
+    payment = None
+    if status in ("paid", "") and currency in ("rub", ""):
+        if amount is None:
+            error = "Не удалось прочитать сумму price"
+        elif eligible(amount):
+            missing = [
+                label for label, value in (
+                    ("школа", school), ("класс", grade or letter), ("Name", name),
+                    ("orderid", order_id), ("Payment status", status), ("Currency", currency),
+                ) if not value
+            ]
+            if missing:
+                error = "Не заполнены поля: " + ", ".join(missing)
+            else:
+                quantities = PRODUCT_LINE.findall(products)
+                quantity = sum(map(int, quantities)) if quantities else None
+                payment = Payment(school, grade, letter, name, int(amount), quantity, order_id)
+
+    signature = (
+        day, status, currency, amount, key(school), key(grade), key(letter), key(name), key(products),
+    )
+    if order_id:
+        orders[order_id].append(SourceRow(sheet, index, order_id, day, payment, signature, error))
+    elif error:
+        review.append((day, Review(sheet, index, order_id, error)))
