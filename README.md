@@ -1,6 +1,6 @@
 # Оплаты по школам
 
-1. Скачайте и запустите [Oplati.exe для Windows](https://github.com/YourDax/OplatyCRM/releases/latest/download/Oplati.exe). При локальной сборке файл находится в `dist\v1.6.2\Oplati.exe`.
+1. Скачайте и запустите [Oplati.exe для Windows](https://github.com/YourDax/OplatyCRM/releases/latest/download/Oplati.exe). При локальной сборке файл находится в `dist\v1.6.3\Oplati.exe`.
 2. Нажмите **Загрузить оплаты…** и откройте выгрузку `.xlsx`. Приложение подставит вчерашнюю дату. Чтобы проверить другой день, введите дату в формате ДД.ММ.ГГГГ.
 3. Выберите школу или класс слева. Справа появятся фамилии и фактически уплаченные суммы.
 4. Нажмите **Сохранить Excel…**. На листе «Сводка» можно перейти к спискам любой школы. При необходимости строки с ошибками появятся на листе «Проверить».
@@ -43,7 +43,7 @@
 python -m pip install -r requirements.txt
 python app.py
 python -m unittest -v
-.\build.ps1 -OutputDirectory dist\v1.6.2
+.\build.ps1 -OutputDirectory dist\v1.6.3
 ```
 
 Для выбора конкретного интерпретатора передайте `-Python C:\путь\к\python.exe`. Сборка включает Playwright. Для подключения к amoCRM нужен установленный Edge или Chrome.

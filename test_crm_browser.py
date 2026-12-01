@@ -2,6 +2,8 @@ import unittest
 from datetime import date
 from pathlib import Path
 
+from playwright.sync_api import Error as BrowserError, sync_playwright
+
 from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, Note, card_id
 from crm_order import feed_order_blocks
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
@@ -114,6 +116,37 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual([("20", "Долг:\n1. Петров Пётр + ???\n2. ???")], crm.drafts)
         self.assertEqual(snapshot.cards[0], result.card)
         self.assertEqual(list(result.card.notes), crm.notes)
+
+    def test_edit_collapsed_debt_note_in_browser(self):
+        body = "долг\n1. Иванов Иван\n2. Петров Пётр"
+        with sync_playwright() as playwright:
+            try:
+                browser = playwright.chromium.launch(channel="msedge")
+            except BrowserError as error:
+                if "Executable doesn't exist" in str(error) or "distribution" in str(error):
+                    self.skipTest("Microsoft Edge is required for the browser fixture")
+                raise
+            with browser:
+                page = browser.new_page()
+                for attributes in ('data-note-id="20"', ""):
+                    with self.subTest(attributes=attributes):
+                        page.set_content(f"""
+                            <article class="feed-note">Заказ<br>Иванов Иван</article>
+                            <article class="feed-item"><article class="feed-note" {attributes}>
+                              <div class="preview">долг<br>1. Иванов…</div>
+                              <button onclick="this.hidden = true; this.previousElementSibling.innerHTML =
+                                'долг<br>1. Иванов Иван<br>2. Петров Пётр'">показать полностью</button>
+                              <button title="Редактировать" onclick="
+                                const editor = document.createElement('textarea');
+                                const preview = this.parentElement.querySelector('.preview');
+                                editor.value = preview.innerText; preview.replaceWith(editor);">✎</button>
+                            </article></article>
+                            <textarea aria-label="Новое примечание"></textarea>
+                        """)
+                        editor = BrowserCrm.edit_note(page, Note("20", body, 1))
+                        editor.fill("Долг: нет")
+                        self.assertEqual("Долг: нет", editor.input_value())
+                        self.assertEqual("", page.get_by_label("Новое примечание").input_value())
 
     def test_creates_separate_note_from_order_roster(self):
         order = "Сделать: Внести заказ в ФМ и добавить примечание со списком из ТГ в сделку.\n1. Иванов Иван"

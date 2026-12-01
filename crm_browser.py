@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 from urllib.parse import urlencode, urlsplit
 
-from playwright.sync_api import Error as BrowserError, sync_playwright
+from playwright.sync_api import Error as BrowserError, expect, sync_playwright
 
 from crm_order import feed_order_blocks, order_task_blocks
 from reconciliation import (
@@ -21,6 +21,8 @@ CARD_PATH = re.compile(r"/leads/detail/(\d+)/?")
 NOTE_EDITOR = 'textarea:visible, [contenteditable="true"]:visible'
 NOTE_MODE = re.compile(r"^\s*Примечание[ \t]*(?:[:：]|\r?\n|$)", re.I)
 NOTE_COMPOSER = ".feed-compose, .notes-wrapper .feed-compose__inner"
+NOTE_EXPAND = re.compile(r"^показать полностью$", re.I)
+NOTE_BOXES = ":is(.feed-note, .feed-note-item, .feed-note-wrapper, .feed-item, .feed-event, [data-note-id])"
 # Playwright's browser-side regular expressions use ASCII word boundaries.
 ORDER_HEADING_LOCATOR = re.compile(r"(?:внести|оформить)\s+заказ|список\s+(?:на|для)\s+заказ", re.I)
 
@@ -409,7 +411,21 @@ class BrowserCrm:
         return editor
 
     @staticmethod
-    def edit_note(tab, note):
+    def reveal_debt_note(note_box, note):
+        if normalize(note.text) in normalize(note_box.inner_text()):
+            return True
+        expand = note_box.get_by_text(NOTE_EXPAND).locator("visible=true")
+        if expand.count() == 1:
+            expand.click()
+            try:
+                # innerText also preserves line breaks rendered as <br>.
+                expect(note_box).to_contain_text(note.text, use_inner_text=True, timeout=2500)
+            except AssertionError:
+                pass
+        return normalize(note.text) in normalize(note_box.inner_text())
+
+    @staticmethod
+    def find_debt_note(tab, note):
         # Match the saved note ID to avoid opening the action menu of another note.
         if not re.fullmatch(r"[0-9]+", note.id):
             raise CrmError("Некорректный ID примечания.")
@@ -419,22 +435,38 @@ class BrowserCrm:
         ).locator("visible=true")
         try:
             note_box.first.wait_for(timeout=3000)
-        except BrowserError as error:
-            text = tab.get_by_text(note.text, exact=True).locator("visible=true")
-            if text.count() != 1:
-                raise CrmError("Примечание «Долг» не найдено в видимой ленте. Карточка открыта для ручной правки.") from error
-            note_box = text.locator("xpath=ancestor-or-self::*[contains(@class, 'feed-note') and "
-                                    "not(contains(@class, 'feed-note__text') or contains(@class, 'feed-note__body'))][1]")
-        if note_box.count() != 1 or normalize(note.text) not in normalize(note_box.inner_text()):
+        except BrowserError:
+            boxes = tab.locator(f'{NOTE_BOXES}:not(:has({NOTE_BOXES})):visible:has-text("долг")')
+            candidates = [
+                box for box in boxes.all()
+                if any(DEBT.match(line) for line in box.inner_text().splitlines())
+                and BrowserCrm.reveal_debt_note(box, note)
+            ]
+            if not candidates:
+                raise CrmError("Примечание «Долг» не найдено в видимой ленте. Карточка открыта для ручной правки.")
+            if len(candidates) != 1:
+                raise CrmError("Не удалось однозначно найти исходное примечание в ленте карточки.")
+            note_box = candidates[0]
+        if note_box.count() != 1:
             raise CrmError("Не удалось однозначно найти исходное примечание в ленте карточки.")
+        if not BrowserCrm.reveal_debt_note(note_box, note):
+            raise CrmError("Текст примечания в ленте отличается от исходного. Карточка открыта для ручной правки.")
+        # Entering edit mode can replace the matching text with a textarea.
+        note_box.evaluate("(element, id) => element.setAttribute('data-oplati-edit-note', id)", note.id)
+        return tab.locator(f'[data-oplati-edit-note="{note.id}"]')
+
+    @staticmethod
+    def edit_note(tab, note):
+        note_box = BrowserCrm.find_debt_note(tab, note)
         edit_name = re.compile(r"^Редактировать(?: примечание)?$", re.I)
         note_box.hover()
         edit = note_box.get_by_text(edit_name).locator("visible=true")
         if not edit.count():
-            edit = note_box.get_by_role("button", name=edit_name)
+            edit = note_box.get_by_role("button", name=edit_name).or_(note_box.get_by_title(edit_name))
         if not edit.count():
             menu = note_box.locator(
                 'button[aria-label*="Действия"], button[aria-label*="Ещё"], '
+                '[title="Действия"], [title="Ещё"], '
                 '[class*="note__menu"], [class*="note__actions"], [class*="note__controls"], '
                 '[class*="note-item__actions"], [class*="note-more"]'
             ).locator("visible=true")
