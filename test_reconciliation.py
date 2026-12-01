@@ -118,13 +118,18 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue(view.can_copy)
         self.assertEqual(view.clipboard_text, "Долг: нет")
 
-        crm = self.crm((100, title, "НГ", "Долг:\n1. Иванов Иван\n2. ???"))
+        crm = self.crm((100, title, "НГ", "Долг:\n1. Иванов Иван\n2. Иванов Иван + Анна\n4. ???\n5."))
         view = class_reconciliation(reconcile(report_for(self.payment), crm).rows)
-        self.assertFalse(view.can_copy)
-        self.assertEqual(view.clipboard_text, "")
-        self.assertIn("2. ???", view.deal.debt_notes[0])
-        self.assertTrue(any("не распознано" in warning for warning in view.warnings))
+        self.assertTrue(view.can_copy)
+        self.assertEqual(view.clipboard_text, "Долг:\n1. Иванов Иван + Анна\n2. ???\n3. [Имя не указано]")
+        self.assertIn("2. Иванов Иван + Анна", view.deal.debt_notes[0])
+        self.assertTrue(any("Не распознано полностью" in warning for warning in view.warnings))
         self.assertTrue(any("Исходный список на заказ отсутствует" in warning for warning in view.warnings))
+
+        grouped = self.crm((100, title, "НГ", "Долг:\n1. Иванов Иван + Анна"))
+        view = class_reconciliation(reconcile(report_for(self.payment), grouped).rows)
+        self.assertEqual(view.debtors, ("Иванов Иван + Анна",))
+        self.assertFalse(view.deal.list_issue)
 
     def test_reconciliation_export_and_input_validation(self):
         with self.assertRaises(ImportErrorXlsx):

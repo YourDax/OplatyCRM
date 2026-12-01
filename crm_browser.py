@@ -283,12 +283,7 @@ class BrowserCrm:
                 order_tasks.update(order_task_blocks(task.get("text"), result_text))
         except CrmError as error:
             order_error = f"Не удалось прочитать задачи сделки. {error}"
-        complete = []
-        for task in order_tasks:
-            people = parse_people(task.splitlines()[1:])
-            if people.people and not people.unrecognized:
-                complete.append(task)
-        if not complete or order_error:
+        if not order_tasks or order_error:
             feed_tasks = self.read_order_from_feed()
             if feed_tasks:
                 order_tasks = set(feed_tasks)

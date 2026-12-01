@@ -9,8 +9,9 @@ ORDER_TASK = re.compile(
     r"\b(?:внести|оформить)\s+заказ\b|\bсписок\s+(?:на|для)\s+заказ(?:а)?\b",
     re.I,
 )
-NUMBERED_LINE = re.compile(r"^\s*(\d{1,3})[.)]\s*(?=[a-zа-яё])", re.I)
-INLINE_NUMBER = re.compile(r"(?<![\w\d])(?=\d{1,3}[.)]\s*[a-zа-яё])", re.I)
+NUMBERED_MARKER = r"[.)](?:[^\S\n]+|(?=$|[a-zа-яё?…*_(\[]))"
+NUMBERED_LINE = re.compile(rf"^\s*(\d{{1,3}}){NUMBERED_MARKER}", re.I)
+INLINE_NUMBER = re.compile(rf"(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
 
 
 class TaskText(HTMLParser):
@@ -51,10 +52,12 @@ def order_task_blocks(description, result=""):
             if not ORDER_TASK.search(normalize(line)):
                 continue
             body = lines[index + 1:]
-            if body and parse_people(body).people:
+            if body:
                 blocks.append(body)
             if lines is descriptions and not any(ORDER_TASK.search(normalize(text)) for text in completion):
-                if completion and (NUMBERED_LINE.match(completion[0]) or len(parse_people(completion).people) >= 2):
+                result_people = parse_people(completion)
+                if completion and (NUMBERED_LINE.match(completion[0]) or
+                                   len(result_people.people) - result_people.unrecognized >= 2):
                     blocks.append(completion)
             break
     return tuple(format_list(block) for block in blocks)
@@ -70,21 +73,18 @@ def feed_order_blocks(text):
         if not ORDER_TASK.search(normalize(heading)):
             continue
         rows = []
+        last_number = 0
         for line in lines[index + 1:]:
             numbered = NUMBERED_LINE.match(line)
             if not numbered:
                 if not rows and normalize(line).rstrip(":") in {"результат", "результат выполнения"}:
                     continue
                 break
-            if int(numbered[1]) != len(rows) + 1:
-                if rows:
-                    rows.append("[Пропущена строка списка]")
-                break
-            if not parse_people([line]).people:
-                if rows:
-                    rows.append("[Нераспознанная строка списка]")
+            number = int(numbered[1])
+            if number <= last_number:
                 break
             rows.append(line)
+            last_number = number
         if rows:
             blocks.append(format_list(rows))
     return tuple(blocks)
@@ -92,5 +92,5 @@ def feed_order_blocks(text):
 
 def format_list(lines):
     # Canonicalize numbering so the same task from the API and the card compares equally.
-    clean_lines = (NUMBERED_LINE.sub("", line).strip() for line in lines)
+    clean_lines = (f"{index}. {NUMBERED_LINE.sub('', line).strip()}" for index, line in enumerate(lines, 1))
     return "\n".join(("Список на заказ", *clean_lines))

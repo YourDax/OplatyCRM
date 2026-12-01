@@ -105,13 +105,13 @@ class BrowserCrmTest(unittest.TestCase):
 
     def test_existing_note_prefills_editor_without_saving(self):
         order = Note("10", "Список\n1. Иванов Иван\n2. Петров Пётр", 1)
-        crm = FixtureCrm([self.target], [order, Note("20", "Долг:\n1. Иванов Иван\n2. Петров Пётр", 1)])
+        crm = FixtureCrm([self.target], [order, Note("20", "Долг:\n1. Иванов Иван\n2. Петров Пётр + ???\n3. ???", 1)])
         snapshot = crm.search(self.report, {})
         view = class_reconciliation(reconcile(self.report, snapshot.as_crm()).rows)
         self.assertEqual(("Иванов Иван",), view.credited)
         result = crm.prepare_debt(snapshot.cards[0], view.clipboard_text)
         self.assertTrue(result.prepared)
-        self.assertEqual([("20", "Долг:\n1. Петров Пётр")], crm.drafts)
+        self.assertEqual([("20", "Долг:\n1. Петров Пётр + ???\n2. ???")], crm.drafts)
         self.assertEqual(snapshot.cards[0], result.card)
         self.assertEqual(list(result.card.notes), crm.notes)
 
@@ -169,12 +169,12 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(people, deal.order_people)
         self.assertFalse(deal.order_issue)
 
-    def test_rendered_task_with_numbering_gap_does_not_become_a_complete_roster(self):
-        feed = "Сделать: Внести заказ\n1.Иванов Иван\n3.Петров Пётр\nНовый этап"
+    def test_rendered_task_keeps_grouped_and_unrecognized_rows_across_numbering_gap(self):
+        feed = "Сделать: Внести заказ\n1.Иванов Иван + Анна\n3. ???\n4.Петров Пётр\nНовый этап"
         crm = FixtureCrm([self.target], feed=feed)
         deal = crm.search(self.report, {}).as_crm().deals[0]
-        self.assertEqual(("Иванов Иван",), deal.order_people)
-        self.assertTrue(deal.order_issue)
+        self.assertEqual(("Иванов Иван + Анна", "???", "Петров Пётр"), deal.order_people)
+        self.assertIn("сохранено строк — 1", deal.order_issue)
 
     def test_concurrent_edit_refreshes_without_writing(self):
         crm = FixtureCrm([self.target], [Note("20", "Долг:\n1. Иванов Иван", 1)])

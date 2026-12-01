@@ -19,7 +19,7 @@ from edit_dialogs import ListDialog, PaymentDialog
 from excel_report import save_report
 from payments import DailyReport, ImportErrorXlsx, TARIFFS, read_payments
 from reconciliation import (
-    CONFIRMED_MATCHES, DEBT, NUMBERED, ClassReconciliation, class_key, class_reconciliation,
+    CONFIRMED_MATCHES, DEBT, ClassReconciliation, class_key, class_reconciliation, parse_people,
     load_mappings, mapping_key, normalize, payment_school_code, pick_lists, reconcile, roster_key,
     save_mappings,
 )
@@ -1088,9 +1088,7 @@ class PaymentsApp:
             return
         applied, text = edited
         if applied:
-            self.list_edits[key] = text if section == "raw" else tuple(
-                name for line in text.splitlines() if (name := NUMBERED.sub("", line.strip()).strip())
-            )
+            self.list_edits[key] = text if section == "raw" else parse_people(text.splitlines()).people
         else:
             self.list_edits.pop(key, None)
         self.saved = None

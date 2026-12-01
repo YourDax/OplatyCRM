@@ -19,11 +19,12 @@ NOTE_COLUMNS = tuple(f"примечание {i}" for i in range(1, 6))
 DEAL_COLUMNS = ("id", "название сделки", "теги сделки")
 PREFIX = re.compile(r"^(?:автосделка\s*:\s*)?нг\b\s*", re.I)
 DEBT = re.compile(r"^\s*долг\b[\s:.–—-]*", re.I)
-NUMBERED = re.compile(r"^\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-я]))")
+NUMBERED = re.compile(r"^\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-яё]))", re.I)
 NOTE_EVENT = re.compile(r"\b(?:оплат\w*|предоплат\w*|добавить|заменить|добавил\w*)\b")
 LATIN_LETTERS = str.maketrans("abcehkmoptxy", "авсенкмортху")
 EMPTY_DEBT = {"нет", "нет долга", "нет долгов", "долгов нет", "0", "все оплатили", "все оплачено"}
 CONFIRMED_MATCHES = {"Совпали имя и фамилия", "Однозначная фамилия в списке", "Подтверждено менеджером"}
+RETAINED_ROWS = "Не распознано полностью, сохранено строк"
 
 
 def normalize(value: object) -> str:
@@ -154,19 +155,23 @@ class NoteList:
     unrecognized: int = 0
 
 
+def recognized_person(text: str) -> bool:
+    name = normalize_name(text.strip(" .,;"))
+    return bool(NAME_RE.fullmatch(name) and not NOTE_EVENT.search(name))
+
+
 def parse_people(lines: list[str]) -> NoteList:
     people = []
     unrecognized = 0
     for line in lines:
-        raw = normalize(line).strip(" .,;")
+        raw = clean(line)
         if not raw:
             continue
-        name = NUMBERED.sub("", raw).strip(" .,;")
-        if NAME_RE.fullmatch(normalize_name(name)) and not NOTE_EVENT.search(name):
-            display = re.sub(r"^\s*\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-яё]))",
-                             "", clean(line), flags=re.I).strip(" .,;")
-            people.append(display)
+        body = NUMBERED.sub("", raw).strip()
+        if all(recognized_person(part) for part in body.split("+")):
+            people.append(body.strip(" .,;"))
         else:
+            people.append(body or "[Имя не указано]")
             unrecognized += 1
     return NoteList(tuple(people), unrecognized)
 
@@ -186,7 +191,7 @@ def order_people(note: str, grade: str) -> NoteList | None:
         return parse_people(lines)
     if len(lines) >= 2:
         names = parse_people(lines)
-        if len(names.people) == len(lines) and all(len(name.split()) >= 2 for name in names.people):
+        if not names.unrecognized and all(len(name.split()) >= 2 for name in names.people):
             return names
     return None
 
@@ -198,7 +203,7 @@ def select_note_list(lists: list[NoteList], source: str) -> tuple[tuple[str, ...
     if unique:
         selected = next(iter(unique.values()))
         if selected.unrecognized:
-            return selected.people, f"{source}: не распознано строк — {selected.unrecognized}"
+            return selected.people, f"{RETAINED_ROWS} — {selected.unrecognized} ({source})"
         return selected.people, ""
     return (), "Список отсутствует в выгрузке"
 
@@ -323,7 +328,8 @@ def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> Reconciliat
     deal = candidates[0]
     if deal.list_issue and not deal.people:
         return ReconciliationRow(payment, deal, "", deal.list_issue)
-    match = match_names(payment.name, deal.people, deal.order_people)
+    people = tuple(person for person in deal.people if recognized_person(person))
+    match = match_names(payment.name, people, deal.order_people)
     status = match.status
     detail = match.reason
     if payment.quantity and payment.quantity > 1:
@@ -360,5 +366,7 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
 
     credited = tuple(person for person in deal.people if normalize(person) in credited_keys)
     debtors = tuple(person for person in deal.people if normalize(person) not in credited_keys)
-    return ClassReconciliation(deal, deal.order_people, debtors, credited,
-                               tuple(dict.fromkeys(exceptions)), bool(deal.source and not deal.list_issue))
+    can_copy = bool(deal.source and (
+        not deal.list_issue or (deal.people and deal.list_issue.startswith(RETAINED_ROWS))
+    ))
+    return ClassReconciliation(deal, deal.order_people, debtors, credited, tuple(dict.fromkeys(exceptions)), can_copy)
