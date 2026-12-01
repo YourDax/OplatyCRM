@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sqlite3
 import sys
 import tkinter as tk
 import webbrowser
@@ -14,10 +15,11 @@ from uuid import uuid4
 
 from playwright.sync_api import Error as BrowserError
 
+from class_progress import ClassProgress
 from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
 from edit_dialogs import ListDialog, PaymentDialog
 from excel_report import save_report
-from payments import DailyReport, ImportErrorXlsx, TARIFFS, read_payments
+from payments import DailyReport, ImportErrorXlsx, TARIFFS, key as payment_key, read_payments
 from reconciliation import (
     CONFIRMED_MATCHES, DEBT, ClassReconciliation, class_key, class_reconciliation, parse_people,
     load_mappings, mapping_key, normalize, payment_school_code, pick_lists, reconcile, roster_key,
@@ -67,6 +69,9 @@ class PaymentsApp:
         self.current_class = None
         self.current_key = None
         local_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        self.class_progress = ClassProgress(local_dir / "Oplati" / "class-progress.sqlite3")
+        self.progress_keys = {}
+        self.marked_classes = set()
         crm_dir = local_dir / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
         self.mapping_path = crm_dir / "crm-mappings.json"
         self.mappings = load_mappings(self.mapping_path)
@@ -179,13 +184,17 @@ class PaymentsApp:
         content.add(right, weight=2)
         tk.Label(left, text="Школы и классы", bg=WHITE, fg=NAVY,
                  font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(1, 8))
-        self.schools = add_tree(left, columns=("count",), selectmode="browse")
+        self.schools = add_tree(left, columns=("count", "processed"), selectmode="browse")
         self.schools.heading("#0", text="Школа / класс", anchor="w")
-        self.schools.column("#0", width=267, minwidth=145)
+        self.schools.column("#0", width=245, minwidth=145)
         self.schools.heading("count", text="Оплат", anchor="center")
         self.schools.column("count", width=70, minwidth=54, stretch=False, anchor="center")
+        self.schools.heading("processed", text="Готово", anchor="center")
+        self.schools.column("processed", width=66, minwidth=66, stretch=False, anchor="center")
         self.schools.tag_configure("school", background=PALE, font=("Segoe UI Semibold", 10))
         self.schools.bind("<<TreeviewSelect>>", self.show_selection)
+        self.schools.bind("<Button-1>", self.click_class_progress)
+        self.schools.bind("<space>", lambda _event: self.toggle_class_progress(self.schools.focus()))
 
         tk.Label(right, textvariable=self.heading, bg=WHITE, fg=NAVY,
                  font=("Segoe UI Semibold", 14)).pack(anchor="w")
@@ -740,6 +749,13 @@ class PaymentsApp:
         old_selection = self.schools.selection()
         saved = self.selection_key(old_selection[0]) if old_selection else None
         self.groups.clear()
+        self.progress_keys.clear()
+        self.marked_classes = set()
+        if self.report:
+            try:
+                self.marked_classes = self.class_progress.marked(self.report.day)
+            except (OSError, sqlite3.Error):
+                self.marked_classes = None
         self.current_class = self.current_key = None
         self.crm_classes.clear()
         self.schools.delete(*self.schools.get_children())
@@ -764,6 +780,7 @@ class PaymentsApp:
             for group in school.classes:
                 child = self.schools.insert(node, "end", text=group.label, values=(len(group.payments),))
                 self.groups[child] = (f"{school.name} · {group.label}", (group,))
+                self.register_class_progress(child, ("class", payment_key(school.name), payment_key(group.label)))
                 if first_class is None:
                     first_class = child
         if self.crm and self.report:
@@ -782,6 +799,38 @@ class PaymentsApp:
             return self.crm_classes[node].deal_id
         return None
 
+    def register_class_progress(self, node, key):
+        self.progress_keys[node] = key
+        symbol = "—" if self.marked_classes is None else ("☑" if key in self.marked_classes else "☐")
+        self.schools.set(node, "processed", symbol)
+
+    def click_class_progress(self, event):
+        if self.schools.identify_region(event.x, event.y) != "cell":
+            return None
+        column = self.schools.identify_column(event.x)
+        if self.schools.column(column, "id") == "processed":
+            return self.toggle_class_progress(self.schools.identify_row(event.y))
+        return None
+
+    def toggle_class_progress(self, node):
+        key = self.progress_keys.get(node)
+        if not key or not self.report:
+            return None
+        try:
+            if self.marked_classes is None:
+                self.marked_classes = self.class_progress.marked(self.report.day)
+            marked = key not in self.marked_classes
+            self.class_progress.set_marked(self.report.day, key, marked)
+        except (OSError, sqlite3.Error):
+            messagebox.showerror("Отметки классов", "Не удалось сохранить отметку класса.", parent=self.root)
+            return "break"
+        if marked:
+            self.marked_classes.add(key)
+        else:
+            self.marked_classes.discard(key)
+        self.schools.set(node, "processed", "☑" if marked else "☐")
+        return "break"
+
     def add_crm_only_classes(self):
         associated = {row.deal.deal_id for row in self.rows_by_order.values() if row.deal}
         associated.update(deal.deal_id for row in self.rows_by_order.values() for deal in row.candidates)
@@ -797,6 +846,7 @@ class PaymentsApp:
             label = deal.title.partition(":")[2].strip() or deal.title
             node = self.schools.insert(buildings[school], "end", text=label, values=(0,))
             self.crm_classes[node] = deal
+            self.register_class_progress(node, ("deal", "", deal.deal_id))
 
     def collect_warnings(self, comparison):
         warnings = []
