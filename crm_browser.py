@@ -134,6 +134,7 @@ class BrowserCrm:
         self.context = None
         self.page = None
         self.pipeline_id = ""
+        self.draft_pending = False
 
     def close(self):
         try:
@@ -147,6 +148,7 @@ class BrowserCrm:
                 self.driver.stop()
             self.page = self.context = self.driver = None
             self.pipeline_id = ""
+            self.draft_pending = False
 
     def check_stop(self):
         if self.stop.is_set():
@@ -156,8 +158,7 @@ class BrowserCrm:
         self.check_stop()
         if self.context is not None and (self.page is None or self.page.is_closed()):
             try:
-                self.page = self.context.new_page()
-                self.page.set_default_timeout(10000)
+                self.use_existing_page()
             except BrowserError:
                 self.close()
         if self.page is None or self.page.is_closed():
@@ -175,8 +176,7 @@ class BrowserCrm:
             if self.context is None:
                 self.close()
                 raise CrmError("Не удалось открыть Edge или Chrome. Закройте другое окно «Оплати» или проверьте установку браузера.")
-            self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
-            self.page.set_default_timeout(10000)
+            self.use_existing_page()
         if not dashboard:
             return
         try:
@@ -186,10 +186,27 @@ class BrowserCrm:
                 raise
             # amoCRM serves the sign-in form along with an unauthorized status.
 
+    def use_existing_page(self):
+        pages = self.context.pages
+        self.page = next((page for page in reversed(pages) if page.url.startswith(self.origin + "/")), None)
+        if self.page is None:
+            self.page = pages[-1] if pages else self.context.new_page()
+        self.page.set_default_timeout(10000)
+
+    def ensure_no_draft(self):
+        if not self.draft_pending:
+            return
+        editor = self.page.locator("[data-oplati-draft]:visible")
+        if editor.count() and editor.evaluate("(element) => (element.value ?? element.innerText).trim()"):
+            self.page.bring_to_front()
+            raise CrmError("Сохраните или закройте открытый черновик «Долг» в amoCRM.")
+        self.draft_pending = False
+
     def navigate(self, path):
         self.check_stop()
         if self.page is None or self.page.is_closed():
             raise CrmError("Окно amoCRM закрыто. Нажмите «Подключить amoCRM…».")
+        self.ensure_no_draft()
         response = self.page.goto(self.origin + path, wait_until="domcontentloaded")
         if response and response.status >= 400:
             raise CrmHttpError(response.status)
@@ -358,37 +375,39 @@ class BrowserCrm:
             raise CrmError("Некорректный ID сделки.")
         if self.page is None or self.page.is_closed():
             self.open(dashboard=False)
-        tab = self.context.new_page()
-        tab.set_default_timeout(10000)
-        tab.goto(f"{self.origin}/leads/detail/{id_}", wait_until="domcontentloaded")
-        tab.bring_to_front()
-        return tab
+        if not self.draft_pending or card_id(self.page.url, self.origin) != id_:
+            self.navigate(f"/leads/detail/{id_}")
+        if card_id(self.page.url, self.origin) != id_:
+            raise CrmError("amoCRM не открыла выбранную карточку.")
+        self.page.bring_to_front()
+        return self.page
 
     def prepare_debt(self, original, text):
         tab = self.open_card(original.id)
-        lookup_page, self.page = self.page, tab
-        try:
-            current = self.read_card(original.id, opened=True)
-            if current != original:
-                return DraftResult(current, "Карточка изменилась. Проверьте новый список перед заполнением.", False)
-            if len(current.debts) > 1:
-                raise CrmError("В карточке несколько примечаний «Долг». Выберите нужное в браузере.")
-            if current.debts:
-                editor = self.edit_note(tab, current.debts[0])
-            else:
-                editor = self.new_note_editor(tab)
-            self.check_stop()
-            if card_id(tab.url, self.origin) != original.id:
-                raise CrmError("Открыта другая карточка. Черновик не заполнен.")
-            # Fill the editor only. Saving or adding the note is a user action.
-            editor.fill(text)
-            actual = editor.evaluate("(element) => element.value ?? element.innerText")
-            if actual.replace("\r\n", "\n").strip() != text.strip():
-                raise CrmError("Проверьте текст в открытом редакторе amoCRM перед сохранением.")
-            tab.bring_to_front()
-            return DraftResult(current, "Черновик заполнен. Проверьте его и сохраните в браузере.", True)
-        finally:
-            self.page = lookup_page
+        self.ensure_no_draft()
+        current = self.read_card(original.id, opened=True)
+        if current != original:
+            return DraftResult(current, "Карточка изменилась. Проверьте новый список перед заполнением.", False)
+        if len(current.debts) > 1:
+            raise CrmError("В карточке несколько примечаний «Долг». Выберите нужное в браузере.")
+        if current.debts:
+            editor = self.edit_note(tab, current.debts[0])
+        else:
+            editor = self.new_note_editor(tab)
+        self.check_stop()
+        if card_id(tab.url, self.origin) != original.id:
+            raise CrmError("Открыта другая карточка. Черновик не заполнен.")
+        # Fill the editor only. Saving or adding the note is a user action.
+        editor.fill(text)
+        self.draft_pending = True
+        actual = editor.evaluate("""(element) => {
+            element.setAttribute('data-oplati-draft', '');
+            return element.value ?? element.innerText;
+        }""")
+        if actual.replace("\r\n", "\n").strip() != text.strip():
+            raise CrmError("Проверьте текст в открытом редакторе amoCRM перед сохранением.")
+        tab.bring_to_front()
+        return DraftResult(current, "Черновик заполнен. Проверьте его и сохраните в браузере.", True)
 
     @staticmethod
     def new_note_editor(tab):

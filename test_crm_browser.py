@@ -89,6 +89,14 @@ class BrowserCrmTest(unittest.TestCase):
                                   (SchoolPayments(self.payment.school, (ClassPayments("1б", (self.payment,)),)),), ())
         self.target = lead(1, "НГ 1б 1101-сп1")
 
+    def open_fixture_browser(self, playwright):
+        try:
+            return playwright.chromium.launch(channel="msedge")
+        except BrowserError as error:
+            if "Executable doesn't exist" in str(error) or "distribution" in str(error):
+                self.skipTest("Microsoft Edge is required for the browser fixture")
+            raise
+
     def test_exact_school_class_tag_and_pipeline(self):
         crm = FixtureCrm([self.target, lead(2, "НГ 2б 1101-сп1"), lead(3, "НГ 1б 11011-сп1"),
                           lead(4, "НГ 1б 1101-сп2", pipeline=8), lead(5, "НГ 1б 1101-сп3", tagged=False),
@@ -120,13 +128,7 @@ class BrowserCrmTest(unittest.TestCase):
     def test_edit_collapsed_debt_note_in_browser(self):
         body = "долг\n1. Иванов Иван\n2. Петров Пётр"
         with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch(channel="msedge")
-            except BrowserError as error:
-                if "Executable doesn't exist" in str(error) or "distribution" in str(error):
-                    self.skipTest("Microsoft Edge is required for the browser fixture")
-                raise
-            with browser:
+            with self.open_fixture_browser(playwright) as browser:
                 page = browser.new_page()
                 for attributes in ('data-note-id="20"', ""):
                     with self.subTest(attributes=attributes):
@@ -147,6 +149,31 @@ class BrowserCrmTest(unittest.TestCase):
                         editor.fill("Долг: нет")
                         self.assertEqual("Долг: нет", editor.input_value())
                         self.assertEqual("", page.get_by_label("Новое примечание").input_value())
+
+    def test_open_card_reuses_browser_tab_and_preserves_pending_draft(self):
+        crm = BrowserCrm(Path("unused"), origin="https://crm.test")
+        with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
+            crm.context = browser.new_context()
+            crm.context.route("https://crm.test/**", lambda route: route.fulfill(
+                status=404 if route.request.url.endswith("/3") else 200,
+                content_type="text/html", body="<textarea data-oplati-draft></textarea>",
+            ))
+            page = crm.context.new_page()
+            self.assertIs(crm.open_card("1"), page)
+            page.locator("textarea").fill("Долг: нет")
+            crm.draft_pending = True
+            self.assertIs(crm.open_card("1"), page)
+            with self.assertRaisesRegex(CrmError, "черновик"):
+                crm.open_card("2")
+            self.assertEqual(page.locator("textarea").input_value(), "Долг: нет")
+            page.locator("textarea").fill("")
+            self.assertIs(crm.open_card("2"), page)
+            self.assertEqual(card_id(page.url, crm.origin), "2")
+            with self.assertRaises(CrmError):
+                crm.open_card("3")
+            with self.assertRaises(CrmError):
+                crm.open_card("3")
+            self.assertEqual(crm.context.pages, [page])
 
     def test_creates_separate_note_from_order_roster(self):
         order = "Сделать: Внести заказ в ФМ и добавить примечание со списком из ТГ в сделку.\n1. Иванов Иван"
