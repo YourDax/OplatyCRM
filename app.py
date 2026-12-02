@@ -1174,7 +1174,7 @@ class PaymentsApp:
         if (self.current_key, "order") in self.list_edits:
             order = f"Список изменён вручную · участников: {len(people_on_order)}"
         elif people_on_order:
-            order = f"В задаче сделки: {len(people_on_order)}"
+            order = f"В сделке · участников: {len(people_on_order)}"
         elif view.deal:
             order = view.deal.order_issue or "Список на заказ пуст"
         else:
@@ -1182,8 +1182,8 @@ class PaymentsApp:
         self.order_caption.configure(text=order)
         if view.deal:
             notes = view.deal.debt_notes
-            caption = (f"Исходное примечание · сделка {view.deal.deal_id}" if notes else
-                       f"Примечание «Долг» отсутствует в карточке · сделка {view.deal.deal_id}")
+            caption = (f"Исходный долг · сделка {view.deal.deal_id}" if notes else
+                       f"Список «Долг» отсутствует в карточке · сделка {view.deal.deal_id}")
             self.crm_debt_caption.configure(text=caption)
         else:
             self.crm_debt_caption.configure(text="Нужно сопоставить карточку класса.")

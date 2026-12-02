@@ -8,10 +8,10 @@ from urllib.parse import urlencode, urlsplit
 
 from playwright.sync_api import Error as BrowserError, expect, sync_playwright
 
-from crm_order import feed_order_blocks, order_task_blocks
+from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_blocks
 from reconciliation import (
     DEBT, PREFIX, CrmFile, Deal, DealIssue, class_key, deal_key,
-    mapping_key, normalize, parse_people, payment_school_code, pick_lists, select_note_list,
+    mapping_key, normalize, payment_school_code, pick_lists,
 )
 
 
@@ -23,8 +23,11 @@ NOTE_MODE = re.compile(r"^\s*Примечание[ \t]*(?:[:：]|\r?\n|$)", re.I
 NOTE_COMPOSER = ".feed-compose, .notes-wrapper .feed-compose__inner"
 NOTE_EXPAND = re.compile(r"^показать полностью$", re.I)
 NOTE_BOXES = ":is(.feed-note, .feed-note-item, .feed-note-wrapper, .feed-item, .feed-event, [data-note-id])"
-# Playwright's browser-side regular expressions use ASCII word boundaries.
-ORDER_HEADING_LOCATOR = re.compile(r"(?:внести|оформить)\s+заказ|список\s+(?:на|для)\s+заказ", re.I)
+FEED_TASKS = ".feed-note-wrapper-task"
+FEED_MESSAGES = (
+    ".feed-note-wrapper-amojo .feed-note__body, .feed-note-wrapper-chat .feed-note__body, "
+    ".feed-note-wrapper-message .feed-note__body"
+)
 
 
 class CrmError(RuntimeError):
@@ -55,35 +58,50 @@ class Card:
     title: str
     notes: tuple[Note, ...]
     read_error: str = ""
-    order_tasks: tuple[str, ...] = ()
-    order_error: str = ""
+    other_lists: tuple[str, ...] = ()
+    source_error: str = ""
 
     @property
     def debts(self):
-        return tuple(note for note in self.notes if DEBT.match(note.text))
+        grade = deal_key(self.title)[1]
+        notes = []
+        for note in self.notes:
+            lines = task_lines(note.text)
+            if lines and DEBT_HEADING.match(lines[0]):
+                blocks = roster_blocks(note.text, grade)
+                if not blocks or (len(blocks) == 1 and DEBT.match(blocks[0])):
+                    notes.append(note)
+        return tuple(notes)
 
     def as_deal(self):
         code, grade = deal_key(self.title)
-        task_lists = [parse_people(task.splitlines()[1:]) for task in self.order_tasks]
-        roster, roster_issue = select_note_list(task_lists, "Список на заказ")
-        if self.order_error:
-            roster_issue = self.order_error
-        elif not task_lists:
-            roster_issue = "В задачах сделки не найден список на заказ"
-        elif roster_issue == "Найдено несколько разных списков":
-            roster_issue = "В задачах найдены разные списки на заказ"
-        elif not roster and not roster_issue:
-            roster_issue = "В задаче заказа нет участников"
-        debts = self.debts
-        if debts:
-            source, people, issue, _, _ = pick_lists([note.text for note in debts], grade)
-            if len(debts) > 1:
-                issue = "В карточке несколько примечаний «Долг»"
+        blocks = (*self.other_lists, *(block for note in self.notes for block in roster_blocks(note.text, grade)))
+        orders = list(dict.fromkeys(block for block in blocks if not DEBT.match(block)))
+        # A standalone debt note is where the updated debt is saved after reconciliation.
+        debt_notes = self.debts
+        if debt_notes:
+            debts = [block for note in debt_notes
+                     for block in (roster_blocks(note.text, grade) or ("Долг",))]
+            raw_debts = tuple(note.text for note in debt_notes)
         else:
-            source, people, issue = ("Список на заказ" if roster else ""), roster, roster_issue
+            debts = list(dict.fromkeys(block for block in blocks if DEBT.match(block)))
+            raw_debts = tuple(debts)
+        source, people, issue, roster, roster_issue = pick_lists(orders + debts, grade)
+        if len(debt_notes) > 1:
+            issue = "В карточке несколько примечаний «Долг»"
+        elif debts and not debt_notes:
+            issue = issue.replace("в примечании «Долг»", "«Долг» в сделке")
+        if not orders:
+            roster_issue = self.source_error or "В сделке не найден список на заказ"
+        elif not roster:
+            roster_issue = "В сделке найдены разные списки на заказ"
+        if not debts:
+            issue = roster_issue or self.source_error
+        elif self.source_error and not roster_issue:
+            roster_issue = self.source_error
         issue = self.read_error or issue
         return Deal(self.id, self.title, code, grade, source, people, issue, roster,
-                    roster_issue, tuple(note.text for note in debts))
+                    roster_issue, raw_debts)
 
 
 @dataclass(frozen=True)
@@ -285,12 +303,14 @@ class BrowserCrm:
                 if note.id in notes and notes[note.id] != note:
                     raise CrmError("Лента карточки изменилась во время чтения. Обновите сверку.")
                 notes[note.id] = note
-        order_tasks = self.read_order_tasks(id_)
-        return Card(id_, lead["name"], tuple(sorted(notes.values(), key=lambda note: note.id)), **order_tasks)
+        grade = deal_key(lead["name"])[1]
+        lists, source_error = self.read_other_lists(id_, grade)
+        return Card(id_, lead["name"], tuple(sorted(notes.values(), key=lambda note: note.id)),
+                    other_lists=lists, source_error=source_error)
 
-    def read_order_tasks(self, id_):
-        order_tasks = set()
-        order_error = ""
+    def read_other_lists(self, id_, grade):
+        lists = set()
+        errors = []
         try:
             tasks = self.pages("/api/v4/tasks", "tasks",
                                **{"filter[entity_type]": "leads", "filter[entity_id]": id_})
@@ -299,43 +319,48 @@ class BrowserCrm:
                     continue
                 result = task.get("result")
                 result_text = result.get("text") if isinstance(result, dict) else ""
-                order_tasks.update(order_task_blocks(task.get("text"), result_text))
+                lists.update(task_roster_blocks(task.get("text"), result_text, grade))
         except CrmError as error:
-            order_error = f"Не удалось прочитать задачи сделки. {error}"
-        if not order_tasks or order_error:
-            feed_tasks = self.read_order_from_feed()
-            if feed_tasks:
-                order_tasks = set(feed_tasks)
-                order_error = ""
-        return {"order_tasks": tuple(sorted(order_tasks)), "order_error": order_error}
-
-    def read_order_from_feed(self):
-        heading = self.page.get_by_text(ORDER_HEADING_LOCATOR)
+            errors.append(f"Не удалось прочитать задачи сделки. {error}")
         try:
-            heading.first.wait_for(timeout=2500)
-        except BrowserError:
-            return ()
-        # The completed task's result can be visible in the card even when it is absent from the task response.
-        text = self.page.locator("body").inner_text()
-        blocks = feed_order_blocks(text)
-        if blocks:
-            return blocks
-        # innerText can omit the numbers generated by HTML ordered lists.
-        lists = heading.evaluate_all(r"""elements => elements.flatMap(heading => {
-            if (!heading.getClientRects().length) return [];
-            let block = heading;
-            for (let depth = 0; block && depth < 6; depth++, block = block.parentElement) {
-                if (block === document.body || block === document.documentElement) break;
-                const lists = [...block.querySelectorAll('ol')].filter(list =>
-                    list.getClientRects().length &&
-                    (heading.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING));
-                if (!lists.length) continue;
-                return lists.map(list => [...list.children].filter(row => row.matches('li') && row.getClientRects().length)
-                    .map((row, index) => String(index + 1) + '. ' + row.innerText.trim()).join('\n'));
-            }
-            return [];
-        })""")
-        return tuple(block for roster in lists for block in feed_order_blocks(f"Внести заказ\n{roster}"))
+            lists.update(self.read_feed_lists(grade))
+        except (BrowserError, CrmError):
+            errors.append("Не удалось полностью прочитать историю сделки.")
+        return tuple(sorted(lists)), " ".join(errors)
+
+    def read_feed_lists(self, grade):
+        feed = self.page.locator(".js-card-feed, .card-holder__feed").first
+        feed.locator(".feed-compose, .feed-note-wrapper").first.wait_for(state="attached", timeout=5000)
+        lists = set()
+        load_more = feed.locator(".js-feed-load-more:visible").first
+        while True:
+            self.check_stop()
+            tasks = feed.locator(FEED_TASKS).evaluate_all("""elements => elements.map(task => {
+                const description = task.querySelector('.feed-note__task-text');
+                const result = task.querySelector('.feed-note__task-result');
+                return description || result
+                    ? [description?.innerHTML || '', result?.innerHTML || '']
+                    : [task.querySelector('.feed-note__body')?.innerHTML || '', ''];
+            })""")
+            for description, result in tasks:
+                lists.update(task_roster_blocks(description, result, grade))
+            for message in feed.locator(FEED_MESSAGES).evaluate_all("""elements => elements
+                .filter(element => element.getClientRects().length)
+                .map(element => {
+                    const paragraphs = [...element.querySelectorAll('.feed-note__message_paragraph')];
+                    return paragraphs.length ? paragraphs.map(p => p.innerHTML).join('<br>') : element.innerHTML;
+                })"""):
+                lists.update(roster_blocks(message, grade))
+            if not load_more.count():
+                return lists
+            count = feed.locator(".feed-note-wrapper").count()
+            load_more.click()
+            self.page.wait_for_function("""count => {
+                const feed = document.querySelector('.js-card-feed, .card-holder__feed');
+                return feed.querySelectorAll('.feed-note-wrapper').length > count ||
+                    ![...feed.querySelectorAll('.js-feed-load-more, .js-feed-loader')]
+                        .some(element => element.getClientRects().length);
+            }""", arg=count, timeout=5000)
 
     def search(self, report, mappings, school_aliases=None):
         self.open_pipeline()
@@ -467,7 +492,7 @@ class BrowserCrm:
             boxes = tab.locator(f'{NOTE_BOXES}:not(:has({NOTE_BOXES})):visible:has-text("долг")')
             candidates = [
                 box for box in boxes.all()
-                if any(DEBT.match(line) for line in box.inner_text().splitlines())
+                if any(DEBT_HEADING.match(line) for line in box.inner_text().splitlines())
                 and BrowserCrm.reveal_debt_note(box, note)
             ]
             if not candidates:

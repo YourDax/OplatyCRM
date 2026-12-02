@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import Error as BrowserError, sync_playwright
 
 from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, Note, card_id
-from crm_order import feed_order_blocks
+from crm_order import roster_blocks
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
 from reconciliation import class_reconciliation, mapping_key, normalize, reconcile
 
@@ -56,8 +56,9 @@ class FixtureCrm(BrowserCrm):
     def request(self, path):
         return self.leads[path.rsplit("/", 1)[-1]]
 
-    def read_order_from_feed(self):
-        return feed_order_blocks(self.feed)
+    def read_feed_lists(self, grade):
+        messages = (self.feed,) if isinstance(self.feed, str) else self.feed
+        return tuple(block for message in messages for block in roster_blocks(message, grade))
 
     def open_card(self, id_):
         self.navigate(f"/leads/detail/{id_}")
@@ -217,13 +218,13 @@ class BrowserCrmTest(unittest.TestCase):
 
     def test_creates_separate_note_from_order_roster(self):
         order = "Сделать: Внести заказ в ФМ и добавить примечание со списком из ТГ в сделку.\n1. Иванов Иван"
-        stale = Note("10", "Список\n1. Петров Пётр", 1)
+        comment = Note("10", "Петров Пётр оплатил заказ", 1)
         tasks = (
             {"entity_id": 1, "entity_type": "leads", "is_completed": True, "text": order},
             {"entity_id": 2, "entity_type": "leads", "text": "Внести заказ\n1. Петров Пётр"},
-            {"entity_id": 1, "entity_type": "leads", "text": "Позвонить\n1. Петров Пётр"},
+            {"entity_id": 1, "entity_type": "leads", "text": "Позвонить Петрову"},
         )
-        crm = FixtureCrm([self.target], [stale], tasks)
+        crm = FixtureCrm([self.target], [comment], tasks)
         snapshot = crm.search(self.report, {})
         view = class_reconciliation(reconcile(self.report, snapshot.as_crm()).rows)
         self.assertEqual(("Иванов Иван",), view.order_people)
@@ -231,7 +232,88 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertTrue(result.prepared)
         self.assertEqual([(None, "Долг: нет")], crm.drafts)
         self.assertEqual((), result.card.debts)
-        self.assertEqual([stale], crm.notes)
+        self.assertEqual([comment], crm.notes)
+
+    def test_reads_both_lists_for_every_pair_of_sources(self):
+        order = "1. Иванов Иван\n2. Петров Пётр"
+        debt = "ДОЛГ:\n1. Петров Пётр"
+        sources = ("note", "task", "chat")
+        for order_source in sources:
+            for debt_source in sources:
+                with self.subTest(order=order_source, debt=debt_source):
+                    texts = {source: [] for source in sources}
+                    texts[order_source].append(order)
+                    texts[debt_source].append(debt)
+                    notes = [Note(str(i), body, 1) for i, body in enumerate(texts["note"])]
+                    tasks = [{"entity_id": 1, "entity_type": "leads", "result": {"text": body}}
+                             for body in texts["task"]]
+                    crm = FixtureCrm([self.target], notes, tasks, texts["chat"])
+                    card = crm.read_card("1")
+                    deal = card.as_deal()
+                    self.assertEqual(("Иванов Иван", "Петров Пётр"), deal.order_people)
+                    self.assertEqual(("Петров Пётр",), deal.people)
+                    self.assertEqual("Долг", deal.source)
+                    self.assertFalse(deal.list_issue or deal.order_issue)
+                    self.assertTrue(crm.prepare_debt(card, "Долг: нет").prepared)
+                    expected_id = card.debts[0].id if debt_source == "note" else None
+                    self.assertEqual([(expected_id, "Долг: нет")], crm.drafts)
+
+    def test_mixed_note_keeps_order_when_debt_draft_is_filled(self):
+        text = "<ol><li>Иванов Иван</li><li>Петров Пётр</li></ol><b>Долг</b><ul><li>Петров Пётр</li></ul>"
+        crm = FixtureCrm([self.target], [Note("10", text, 1)])
+        card = crm.read_card("1")
+        self.assertEqual(("Иванов Иван", "Петров Пётр"), card.as_deal().order_people)
+        self.assertEqual(("Петров Пётр",), card.as_deal().people)
+        self.assertTrue(crm.prepare_debt(card, "Долг: нет").prepared)
+        self.assertEqual([(None, "Долг: нет")], crm.drafts)
+
+    def test_updated_debt_note_supersedes_debt_in_chat(self):
+        crm = FixtureCrm([self.target], [Note("10", "Долг: нет", 1)],
+                         feed=("1. Иванов Иван", "Долг:\n1. Иванов Иван"))
+        deal = crm.read_card("1").as_deal()
+        self.assertEqual(("Иванов Иван",), deal.order_people)
+        self.assertEqual((), deal.people)
+        self.assertFalse(deal.list_issue)
+
+    def test_reads_chat_paragraphs_and_older_messages_in_browser(self):
+        crm = BrowserCrm(Path("unused"))
+        with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
+            crm.page = browser.new_page()
+            crm.page.set_content("""
+                <main class="js-card-feed">
+                    <div class="feed-note-wrapper feed-note-wrapper-amojo">
+                        <div class="feed-note__body">
+                            <span class="feed-note__message_paragraph">Долг:</span>
+                            <span class="feed-note__message_paragraph">1. Петров Пётр</span>
+                        </div>
+                    </div>
+                    <div class="feed-note-wrapper feed-note-wrapper_system">
+                        <div class="feed-note__body">1. Посторонний Текст</div>
+                    </div>
+                    <button class="js-feed-load-more" onclick="
+                        this.insertAdjacentHTML('beforebegin', document.querySelector('template').innerHTML);
+                        this.hidden = true;">
+                        Загрузить ещё
+                    </button>
+                    <template>
+                        <div class="feed-note-wrapper feed-note-wrapper-amojo">
+                            <div class="feed-note__body">
+                                <ol><li>Иванов Иван</li><li>Петров Пётр</li></ol>
+                            </div>
+                        </div>
+                    </template>
+                </main>
+            """)
+            blocks = crm.read_feed_lists("1б")
+        self.assertEqual({"Долг\n1. Петров Пётр", "Список на заказ\n1. Иванов Иван\n2. Петров Пётр"}, blocks)
+
+    def test_numbered_debt_in_task_result_inherits_heading(self):
+        task = {"entity_id": 1, "entity_type": "leads", "text": "Долг:",
+                "result": {"text": "1. Иванов Иван"}}
+        crm = FixtureCrm([self.target], tasks=(task,), feed="1. Иванов Иван\n2. Петров Пётр")
+        deal = crm.read_card("1").as_deal()
+        self.assertEqual(("Иванов Иван",), deal.people)
+        self.assertEqual(("Иванов Иван", "Петров Пётр"), deal.order_people)
 
     def test_task_roster_guards_against_namesakes_in_existing_debt(self):
         task = {"entity_id": 1, "entity_type": "leads", "text": "<div>Внести заказ</div>"

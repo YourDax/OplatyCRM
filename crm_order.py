@@ -2,16 +2,19 @@ import re
 from html import unescape
 from html.parser import HTMLParser
 
-from reconciliation import normalize, parse_people
+from reconciliation import EMPTY_DEBT, class_key, normalize, parse_people
 
 
 ORDER_TASK = re.compile(
-    r"\b(?:внести|оформить)\s+заказ\b|\bсписок\s+(?:на|для)\s+заказ(?:а)?\b",
+    r"\b(?:внести|оформить)\s+заказ\b|^список\s*:?(?:$|\s+(?:на|для)\s+заказ(?:а)?\b)",
     re.I,
 )
 NUMBERED_MARKER = r"[.)](?:[^\S\n]+|(?=$|[a-zа-яё?…*_(\[]))"
 NUMBERED_LINE = re.compile(rf"^\s*(\d{{1,3}}){NUMBERED_MARKER}", re.I)
 INLINE_NUMBER = re.compile(rf"(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
+DEBT_HEADING = re.compile(r"^[*_\"«]*(?:список\s+должников\b|долг\b)[*_\"»]*[\s:：.–—-]*", re.I)
+RESULT_HEADING = re.compile(r"^результат(?: выполнения)?\s*:?$", re.I)
+BULLET_LINE = re.compile(r"^[-–—•●▪*]\s+")
 
 
 class TaskText(HTMLParser):
@@ -24,6 +27,8 @@ class TaskText(HTMLParser):
     def handle_starttag(self, tag, _attrs):
         if tag in {"br", "li", "p", "div"}:
             self.parts.append("\n")
+        if tag == "li":
+            self.parts.append("• ")
 
     def handle_endtag(self, tag):
         if tag in {"li", "p", "div"}:
@@ -39,58 +44,79 @@ def task_lines(value):
     parser = TaskText()
     parser.feed(unescape(value))
     parser.close()
-    return [part.strip() for line in "".join(parser.parts).splitlines()
-            for part in INLINE_NUMBER.split(line) if part.strip()]
-
-
-def order_task_blocks(description, result=""):
-    descriptions = task_lines(description)
-    completion = task_lines(result)
-    blocks = []
-    for lines in (descriptions, completion):
-        for index, line in enumerate(lines):
-            if not ORDER_TASK.search(normalize(line)):
-                continue
-            body = lines[index + 1:]
-            if body:
-                blocks.append(body)
-            if lines is descriptions and not any(ORDER_TASK.search(normalize(text)) for text in completion):
-                result_people = parse_people(completion)
-                if completion and (NUMBERED_LINE.match(completion[0]) or
-                                   len(result_people.people) - result_people.unrecognized >= 2):
-                    blocks.append(completion)
-            break
-    return tuple(format_list(block) for block in blocks)
-
-
-def feed_order_blocks(text):
-    """Read the numbered task result from the rendered card. Stop at the next feed item."""
     lines = []
-    for line in text.splitlines():
-        lines.extend(part.strip() for part in INLINE_NUMBER.split(line) if part.strip())
+    for row in "".join(parser.parts).splitlines():
+        parts = [part.strip() for part in INLINE_NUMBER.split(row) if part.strip()]
+        if parts and BULLET_LINE.match(parts[0] + " "):
+            if parts[0] in "-–—•●▪*" and len(parts) > 1:
+                parts.pop(0)
+            elif len(parts) == 1 and parts[0] not in "-–—•●▪*":
+                parts[0] = "- " + BULLET_LINE.sub("", parts[0])
+        lines.extend(parts)
+    return lines
+
+
+def roster_blocks(value, grade="", *, initial_heading=""):
+    """Split one message, note or task field into independently labelled rosters."""
+    heading = initial_heading
+    rows = []
+    marked = False
+    last_number = 0
     blocks = []
-    for index, heading in enumerate(lines):
-        if not ORDER_TASK.search(normalize(heading)):
+
+    def finish():
+        plain_names = (len(rows) >= 2 and not parse_people(rows).unrecognized
+                       and all(len(row.split()) >= 2 for row in rows))
+        if rows and (heading or marked or plain_names):
+            if heading == "Долг" and normalize("\n".join(rows)).strip(" .") in EMPTY_DEBT:
+                blocks.append("Долг: нет")
+            else:
+                blocks.append(format_list(heading or "Список на заказ", rows))
+
+    for line in task_lines(value):
+        debt = DEBT_HEADING.match(line)
+        if debt or ORDER_TASK.search(normalize(line)) or (grade and class_key(line) == grade):
+            finish()
+            heading = "Долг" if debt else "Список на заказ"
+            rows, marked, last_number = [], False, 0
+            line = line[debt.end():] if debt else ""
+            if not line:
+                continue
+        if not rows and RESULT_HEADING.fullmatch(line):
             continue
-        rows = []
-        last_number = 0
-        for line in lines[index + 1:]:
-            numbered = NUMBERED_LINE.match(line)
-            if not numbered:
-                if not rows and normalize(line).rstrip(":") in {"результат", "результат выполнения"}:
-                    continue
-                break
-            number = int(numbered[1])
-            if number <= last_number:
-                break
+        numbered = NUMBERED_LINE.match(line)
+        bullet = BULLET_LINE.match(line)
+        if numbered or bullet:
+            if (numbered and int(numbered[1]) <= last_number) or (rows and not marked):
+                if marked:
+                    finish()
+                    heading = ""
+                rows = []
+            marked = True
+            last_number = int(numbered[1]) if numbered else 0
+            rows.append(line[bullet.end():] if bullet else NUMBERED_LINE.sub("", line).strip())
+        elif not marked and (heading or not parse_people([line]).unrecognized):
             rows.append(line)
-            last_number = number
-        if rows:
-            blocks.append(format_list(rows))
+        else:
+            finish()
+            rows, heading, marked, last_number = [], "", False, 0
+    finish()
     return tuple(blocks)
 
 
-def format_list(lines):
+def task_roster_blocks(description, result="", grade=""):
+    description_lists = roster_blocks(description, grade)
+    lines = task_lines(description)
+    heading = ""
+    if not description_lists and lines:
+        if DEBT_HEADING.fullmatch(lines[-1]):
+            heading = "Долг"
+        elif ORDER_TASK.search(normalize(lines[-1])):
+            heading = "Список на заказ"
+    return description_lists + roster_blocks(result, grade, initial_heading=heading)
+
+
+def format_list(heading, lines):
     # Canonicalize numbering so the same task from the API and the card compares equally.
-    clean_lines = (f"{index}. {NUMBERED_LINE.sub('', line).strip()}" for index, line in enumerate(lines, 1))
-    return "\n".join(("Список на заказ", *clean_lines))
+    clean_lines = (f"{index}. {line}" for index, line in enumerate(lines, 1))
+    return "\n".join((heading, *clean_lines))
