@@ -19,7 +19,7 @@ from class_progress import ClassProgress
 from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
 from edit_dialogs import ListDialog, PaymentDialog, SchoolAliasDialog
 from excel_report import save_report
-from payments import DailyReport, ImportErrorXlsx, TARIFFS, key as payment_key, read_payments
+from payments import DailyReport, ImportErrorXlsx, key as payment_key, read_payments
 from reconciliation import (
     CONFIRMED_MATCHES, DEBT, SCHOOL_NAMES_KEY, ClassReconciliation, class_key, class_reconciliation, deal_key, parse_people,
     load_mappings, load_school_aliases, mapping_key, normalize, payment_school_code, pick_lists, reconcile,
@@ -1216,7 +1216,7 @@ class PaymentsApp:
                 if row is None:
                     continue
                 credited = (view.can_copy and row.status in CONFIRMED_MATCHES and row.matched_name in view.credited
-                            and payment.amount in TARIFFS and payment.quantity == 1)
+                            and payment.is_single_tariff)
                 self.names.set(payment.order_id, "comparison", "Зачтена" if credited else "Проверить")
                 if not credited:
                     self.names.item(payment.order_id, tags=("review",))
@@ -1224,7 +1224,10 @@ class PaymentsApp:
     def render_rosters(self, view, *, unlinked=False):
         manual_result = self.list_edits.get((self.current_key, "result"))
         if view and manual_result is not None:
-            view = replace(view, debtors=manual_result, can_copy=True)
+            people, previous_credits = manual_result
+            new_credits = {normalize(person) for person in view.credited} - previous_credits
+            debtors = tuple(person for person in people if normalize(person) not in new_credits)
+            view = replace(view, debtors=debtors, can_copy=True)
         self.class_view = view
         self.update_edit_buttons()
         self.update_write_button()
@@ -1354,7 +1357,8 @@ class PaymentsApp:
         if add:
             source_school = next(item for item in self.base_report.schools if item.name == school)
             template = next(item for item in source_school.classes if item.label == group.label).payments[0]
-            updated = replace(template, order_id=f"manual-{uuid4().hex}", name=name, amount=amount, quantity=quantity)
+            updated = replace(template, order_id=f"manual-{uuid4().hex}", name=name, amount=amount,
+                              quantity=quantity, payment_date_export=False)
             payments = (*group.payments, updated)
         else:
             updated = replace(payment, name=name, amount=amount, quantity=quantity)
@@ -1424,13 +1428,20 @@ class PaymentsApp:
             return
         applied, text = edited
         if applied:
-            self.list_edits[key] = text if section == "raw" else parse_people(text.splitlines()).people
+            if section == "result":
+                self.store_manual_debtors(parse_people(text.splitlines()).people)
+            else:
+                self.list_edits[key] = text if section == "raw" else parse_people(text.splitlines()).people
         else:
             self.list_edits.pop(key, None)
         self.saved = None
         self.open_button.state(["disabled"])
         self.refresh_class_browser()
         self.status.set("Изменения списка применены в «Оплати».")
+
+    def store_manual_debtors(self, people):
+        credited = frozenset(normalize(person) for person in self.class_view.credited)
+        self.list_edits[(self.current_key, "result")] = people, credited
 
     def update_edit_buttons(self):
         active = self.current_class is not None and not self.crm_busy
@@ -1450,7 +1461,7 @@ class PaymentsApp:
             return "break"
         selected = {int(row) for row in self.debt_names.selection()}
         remaining = tuple(name for index, name in enumerate(self.class_view.debtors) if index not in selected)
-        self.list_edits[(self.current_key, "result")] = remaining
+        self.store_manual_debtors(remaining)
         self.render_rosters(self.class_view)
         if remaining:
             row = str(min(min(selected), len(remaining) - 1))

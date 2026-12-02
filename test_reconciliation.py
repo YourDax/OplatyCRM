@@ -149,6 +149,33 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(view.debtors, ("Иванов Иван + Анна",))
         self.assertFalse(view.deal.list_issue)
 
+    def test_short_payment_export_credits_unique_full_tariffs(self):
+        roster = ("1. Иванов Иван\n2. Сидоров Сидор\n3. Петров Пётр\n"
+                  "4. Орлов Олег\n5. Волков Антон\n6. Волков Павел")
+        crm = self.crm((100, "НГ 3г 1101-сп2", "НГ", f"3г\n{roster}", f"Долг:\n{roster}"))
+        path = self.folder / "payments.xlsx"
+        book = Workbook()
+        book.active.append(("школа", "класс", "класс_буква", "Name", "Сумма заказа", "Дата оплаты"))
+        for name, amount in (
+            ("Иванов Иван", 1400), ("Сидор Сидоров", 1400), ("Петров Пётр", 700),
+            ("Орлов Олег", 2800), ("Антон Волков", 1400), ("Волков Антон", 1400),
+            ("Волков", 1400),
+        ):
+            book.active.append((SCHOOL, "3", "Г", name, amount, DAY))
+        book.save(path)
+        book.close()
+
+        rows = reconcile(read_payments(path).report(DAY), crm).rows
+        view = class_reconciliation(rows)
+        self.assertEqual(view.credited, ("Иванов Иван", "Сидоров Сидор"))
+        self.assertEqual(view.debtors, ("Петров Пётр", "Орлов Олег", "Волков Антон", "Волков Павел"))
+        self.assertEqual(len(view.warnings), 4)
+        self.assertTrue(any("несколько строк списка или оплат" in warning for warning in view.warnings))
+        self.assertIsNone(rows[0].payment.quantity)
+
+        legacy = Payment(SCHOOL, "3", "Г", "Иванов Иван", 1400, None, "legacy-unknown")
+        self.assertFalse(class_reconciliation(reconcile(report_for(legacy), crm).rows).credited)
+
     def test_reconciliation_export_and_input_validation(self):
         with self.assertRaises(ImportErrorXlsx):
             self.crm((100, "что-то"), headers=("ID", "Название сделки"))

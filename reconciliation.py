@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 from name_matching import NAME_RE, match_names, normalize_name
-from payments import DailyReport, ImportErrorXlsx, Payment, TARIFFS, clean
+from payments import DailyReport, ImportErrorXlsx, Payment, clean
 
 
 NOTE_COLUMNS = tuple(f"примечание {i}" for i in range(1, 6))
@@ -386,7 +386,7 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
         if row.status not in CONFIRMED_MATCHES:
             detail = f" ({row.detail})" if row.detail else ""
             exceptions.append(f"{row.payment.name} — {row.status}{detail}")
-        elif row.payment.amount not in TARIFFS or row.payment.quantity != 1:
+        elif not row.payment.is_single_tariff:
             exceptions.append(f"{row.payment.name} — сумма или состав заказа требуют проверки")
         elif row.matched_name:
             safe_matches[normalize(row.matched_name)].append(row)

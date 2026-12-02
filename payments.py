@@ -72,6 +72,13 @@ class Payment:
     amount: int
     quantity: int | None
     order_id: str
+    payment_date_export: bool = False
+
+    @property
+    def is_single_tariff(self) -> bool:
+        return self.amount in TARIFFS and (
+            self.quantity == 1 or (self.quantity is None and self.payment_date_export)
+        )
 
     @property
     def surname(self) -> str:
@@ -217,9 +224,8 @@ def read_payments(path: Path) -> PaymentFile:
                         "sent": fields.get("дата оплаты"),
                         "currency": "RUB",
                         "payment status": "Paid",
-                        "products": None,
                     }
-                read_row(fields, sheet.title, index, orders, review)
+                read_row(fields, sheet.title, index, orders, review, payment_date_export=payment_export)
     except (OSError, BadZipFile, KeyError, ValueError) as error:
         raise ImportErrorXlsx("Не удалось прочитать данные из книги Excel.") from error
     finally:
@@ -230,7 +236,8 @@ def read_payments(path: Path) -> PaymentFile:
     return PaymentFile(dict(orders), tuple(review))
 
 
-def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list) -> None:
+def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
+             *, payment_date_export: bool) -> None:
     order_id = clean(fields.get("orderid"))
     status = key(fields.get("payment status"))
     currency = key(fields.get("currency"))
@@ -265,7 +272,8 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list) -
             else:
                 quantities = PRODUCT_LINE.findall(products)
                 quantity = sum(map(int, quantities)) if quantities else None
-                payment = Payment(school, grade, letter, name, int(amount), quantity, order_id)
+                payment = Payment(school, grade, letter, name, int(amount), quantity, order_id,
+                                  payment_date_export=payment_date_export)
 
     signature = (
         day, status, currency, amount, key(school), key(grade), key(letter), key(name), key(products),
