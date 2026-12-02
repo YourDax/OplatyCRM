@@ -38,6 +38,42 @@ class PaymentDialog(simpledialog.Dialog):
         return True
 
 
+class SchoolAliasDialog(simpledialog.Dialog):
+    def __init__(self, parent, school, alias, save):
+        self.school = school
+        self.alias = alias
+        self.save = save
+        super().__init__(parent, "Редактировать сокращение" if school else "Добавить сокращение")
+
+    def body(self, frame):
+        self.entries = []
+        for row, (label, value) in enumerate((("Название школы", self.school), ("Сокращение", self.alias))):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=5)
+            entry = ttk.Entry(frame, width=48)
+            entry.grid(row=row, column=1, padx=8, pady=5)
+            entry.insert(0, value)
+            self.entries.append(entry)
+        return self.entries[1 if self.school else 0]
+
+    def buttonbox(self):
+        bar = ttk.Frame(self, padding=8)
+        ttk.Button(bar, text="Сохранить", command=self.ok).pack(side="left")
+        ttk.Button(bar, text="Отмена", command=self.cancel).pack(side="right")
+        bar.pack(fill="x")
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+
+    def validate(self):
+        school, alias = (" ".join(entry.get().split()) for entry in self.entries)
+        if not school or not alias:
+            messagebox.showerror("Сокращения школ", "Заполните название школы и сокращение.", parent=self)
+            return False
+        if not self.save(school, alias, self):
+            return False
+        self.result = school
+        return True
+
+
 class ListDialog(simpledialog.Dialog):
     def __init__(self, parent, title, text, *, raw=False, can_reset=False):
         self.text = text

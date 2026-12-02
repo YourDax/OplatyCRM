@@ -17,11 +17,11 @@ from playwright.sync_api import Error as BrowserError
 
 from class_progress import ClassProgress
 from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
-from edit_dialogs import ListDialog, PaymentDialog
+from edit_dialogs import ListDialog, PaymentDialog, SchoolAliasDialog
 from excel_report import save_report
 from payments import DailyReport, ImportErrorXlsx, TARIFFS, key as payment_key, read_payments
 from reconciliation import (
-    CONFIRMED_MATCHES, DEBT, ClassReconciliation, class_key, class_reconciliation, deal_key, parse_people,
+    CONFIRMED_MATCHES, DEBT, SCHOOL_NAMES_KEY, ClassReconciliation, class_key, class_reconciliation, deal_key, parse_people,
     load_mappings, load_school_aliases, mapping_key, normalize, payment_school_code, pick_lists, reconcile,
     roster_key, save_mappings, save_school_aliases,
 )
@@ -967,12 +967,8 @@ class PaymentsApp:
                 self.render_progress(node)
 
     def show_school_aliases(self):
-        if not self.school_aliases:
-            messagebox.showinfo("Сокращения школ", "Выберите школу или класс, введите сокращение "
-                                "в поле «Сокращение в amoCRM» и нажмите «Сохранить».", parent=self.root)
-            return
         dialog = tk.Toplevel(self.root)
-        dialog.title("Сохранённые сокращения школ")
+        dialog.title("Сокращения школ")
         dialog.geometry("800x400")
         dialog.minsize(475, 240)
         dialog.transient(self.root)
@@ -987,11 +983,71 @@ class PaymentsApp:
         tree.heading("alias", text="Сокращение", anchor="w")
         tree.column("school", width=580, minwidth=280)
         tree.column("alias", width=175, minwidth=125, stretch=False)
-        current_names = {normalize(school.name): school.name for school in self.report.schools} if self.report else {}
-        for key, alias in sorted(self.school_aliases.items()):
-            tree.insert("", "end", values=(self.alias_school_names.get(key, current_names.get(key, key)), alias))
-        ttk.Button(content, text="Закрыть", command=dialog.destroy).pack(anchor="e", pady=(8, 0))
-        tree.focus_set()
+
+        def update_actions(_event=None):
+            state = ["!disabled"] if tree.selection() else ["disabled"]
+            edit_button.state(state)
+            delete_button.state(state)
+
+        def refresh(selected=None):
+            tree.delete(*tree.get_children())
+            current_names = ({normalize(school.name): school.name for school in self.report.schools}
+                             if self.report else {})
+            for key, alias in sorted(self.school_aliases.items()):
+                tree.insert("", "end", iid=key, values=(
+                    self.alias_school_names.get(key, current_names.get(key, key)), alias,
+                ))
+            rows = tree.get_children()
+            if rows:
+                row = selected if selected in rows else rows[0]
+                tree.selection_set(row)
+                tree.focus(row)
+                tree.see(row)
+                tree.focus_set()
+            else:
+                add_button.focus_set()
+            empty_status.configure(text="" if rows else "Сокращений пока нет.")
+            update_actions()
+
+        def open_editor(key=None):
+            school, alias = tree.item(key, "values") if key is not None else ("", "")
+            editor = SchoolAliasDialog(
+                dialog, school, alias,
+                lambda name, code, parent: self.change_school_alias(name, code, key, parent=parent),
+            )
+            dialog.grab_set()
+            if editor.result is not None:
+                refresh(normalize(editor.result))
+
+        def edit_selected(_event=None):
+            if selection := tree.selection():
+                open_editor(selection[0])
+
+        def delete_selected(_event=None):
+            selection = tree.selection()
+            if not selection:
+                return
+            key = selection[0]
+            school, alias = tree.item(key, "values")
+            if messagebox.askyesno("Удалить сокращение", f"Удалить «{alias}» для школы «{school}»?", parent=dialog):
+                if self.change_school_alias(school, "", key, parent=dialog):
+                    refresh()
+
+        actions = ttk.Frame(content, padding=(0, 8, 0, 0))
+        actions.pack(fill="x")
+        add_button = ttk.Button(actions, text="Добавить…", command=open_editor)
+        edit_button = ttk.Button(actions, text="Редактировать…", command=edit_selected)
+        delete_button = ttk.Button(actions, text="Удалить", command=delete_selected)
+        for button in (add_button, edit_button, delete_button):
+            button.pack(side="left", padx=(0, 6))
+        empty_status = ttk.Label(actions)
+        empty_status.pack(side="left")
+        ttk.Button(actions, text="Закрыть", command=dialog.destroy).pack(side="right")
+        tree.bind("<<TreeviewSelect>>", update_actions)
+        tree.bind("<Return>", edit_selected)
+        tree.bind("<Double-1>", lambda event: open_editor(row) if (row := tree.identify_row(event.y)) else None)
+        tree.bind("<Delete>", delete_selected)
+        refresh()
 
     def show_school_alias(self, school):
         if school == self.alias_school:
@@ -1021,29 +1077,43 @@ class PaymentsApp:
         key = normalize(self.alias_school)
         alias = " ".join(self.school_alias.get().split())
         self.school_alias.set(alias)
-        alias_changed = self.school_aliases.get(key, "") != alias
-        if not alias_changed and (not alias or key in self.alias_school_names):
-            return True
+        school = self.alias_school_names.get(key, self.alias_school)
+        return self.change_school_alias(school, alias, key, parent=self.root, restart=restart)
+
+    def change_school_alias(self, school, alias, original_key, *, parent, restart=True):
+        key = normalize(school)
+        if not key or key == SCHOOL_NAMES_KEY or (alias and not normalize(alias)):
+            messagebox.showerror("Сокращения школ", "Проверьте название школы и сокращение.", parent=parent)
+            return False
+        if alias and key != original_key and key in self.school_aliases:
+            messagebox.showerror("Сокращения школ", "У этой школы уже есть сокращение.", parent=parent)
+            return False
         aliases = self.school_aliases.copy()
         names = self.alias_school_names.copy()
+        if original_key is not None:
+            aliases.pop(original_key, None)
+            names.pop(original_key, None)
         if alias:
             aliases[key] = alias
-            names[key] = self.alias_school
-        else:
-            aliases.pop(key, None)
-            names.pop(key, None)
+            names[key] = school
+        if aliases == self.school_aliases and names == self.alias_school_names:
+            return True
         try:
             save_school_aliases(self.school_alias_path, aliases, names)
         except OSError:
-            messagebox.showerror("Сокращение в amoCRM", "Не удалось сохранить сокращение школы.", parent=self.root)
+            messagebox.showerror("Сокращения школ", "Не удалось сохранить изменения.", parent=parent)
             return False
+        changed_keys = {item for item in (key, original_key) if self.school_aliases.get(item) != aliases.get(item)}
         self.school_aliases = aliases
         self.alias_school_names = names
-        self.update_alias_status()
-        if not alias_changed:
+        active_key = normalize(self.alias_school)
+        if active_key in changed_keys:
+            self.school_alias.set(aliases.get(active_key, ""))
+            if active_key not in aliases:
+                self.alias_status.configure(text="✓ Сброшено", fg=TEAL)
+        self.status.set(f"Сокращение в amoCRM сохранено: {alias}" if alias else "Сокращение школы удалено.")
+        if self.report is None or not any(normalize(item.name) in changed_keys for item in self.report.schools):
             return True
-        if not alias:
-            self.alias_status.configure(text="✓ Сброшено", fg=TEAL)
         self.crm = None
         self.crm_snapshot = CrmSnapshot(())
         self.confirmed.clear()
@@ -1051,7 +1121,6 @@ class PaymentsApp:
         self.open_button.state(["disabled"])
         self.refresh_class_browser()
         self.update_comparison_button()
-        self.status.set(f"Сокращение в amoCRM сохранено: {alias}" if alias else "Восстановлен обычный поиск школы.")
         if restart and self.crm_connected:
             if self.crm_busy:
                 self.school_search_pending = True

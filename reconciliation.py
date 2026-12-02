@@ -27,6 +27,7 @@ LATIN_LETTERS = str.maketrans("abcehkmoptxy", "авсенкмортху")
 EMPTY_DEBT = {"нет", "нет долга", "нет долгов", "долгов нет", "0", "все оплатили", "все оплачено"}
 CONFIRMED_MATCHES = {"Совпали имя и фамилия", "Однозначная фамилия в списке", "Подтверждено менеджером"}
 RETAINED_ROWS = "Не распознано полностью, сохранено строк"
+SCHOOL_NAMES_KEY = "_school_names"
 
 
 def normalize(value: object) -> str:
@@ -93,7 +94,7 @@ def load_mappings(path: Path) -> dict[str, str]:
 def load_school_aliases(path: Path) -> tuple[dict[str, str], dict[str, str]]:
     stored = _read_mapping_file(path)
     aliases = {key: value for key, value in stored.items() if isinstance(value, str) and value.strip()}
-    names = stored.get("_school_names")
+    names = stored.get(SCHOOL_NAMES_KEY)
     if not isinstance(names, dict):
         return aliases, {}
     return aliases, {key: value for key, value in names.items()
@@ -108,7 +109,7 @@ def save_mappings(path: Path, mappings: Mapping[str, object]) -> None:
 
 
 def save_school_aliases(path: Path, aliases: dict[str, str], names: dict[str, str]) -> None:
-    save_mappings(path, {**aliases, "_school_names": names})
+    save_mappings(path, {**aliases, SCHOOL_NAMES_KEY: names})
 
 
 @dataclass(frozen=True)
