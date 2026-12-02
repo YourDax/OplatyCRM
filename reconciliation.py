@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from zipfile import BadZipFile
@@ -77,19 +78,37 @@ def mapping_key(payment: Payment) -> str:
     return roster_key(payment.school, " ".join((payment.grade, payment.letter)).strip())
 
 
-def load_mappings(path: Path) -> dict[str, str]:
+def _read_mapping_file(path: Path) -> dict[str, object]:
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return {key: value for key, value in stored.items() if isinstance(value, str)} if isinstance(stored, dict) else {}
+    return stored if isinstance(stored, dict) else {}
 
 
-def save_mappings(path: Path, mappings: dict[str, str]) -> None:
+def load_mappings(path: Path) -> dict[str, str]:
+    return {key: value for key, value in _read_mapping_file(path).items() if isinstance(value, str)}
+
+
+def load_school_aliases(path: Path) -> tuple[dict[str, str], dict[str, str]]:
+    stored = _read_mapping_file(path)
+    aliases = {key: value for key, value in stored.items() if isinstance(value, str) and value.strip()}
+    names = stored.get("_school_names")
+    if not isinstance(names, dict):
+        return aliases, {}
+    return aliases, {key: value for key, value in names.items()
+                     if key in aliases and isinstance(value, str) and value.strip()}
+
+
+def save_mappings(path: Path, mappings: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(mappings, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.write_text(json.dumps(dict(mappings), ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(path)
+
+
+def save_school_aliases(path: Path, aliases: dict[str, str], names: dict[str, str]) -> None:
+    save_mappings(path, {**aliases, "_school_names": names})
 
 
 @dataclass(frozen=True)

@@ -22,8 +22,8 @@ from excel_report import save_report
 from payments import DailyReport, ImportErrorXlsx, TARIFFS, key as payment_key, read_payments
 from reconciliation import (
     CONFIRMED_MATCHES, DEBT, ClassReconciliation, class_key, class_reconciliation, deal_key, parse_people,
-    load_mappings, mapping_key, normalize, payment_school_code, pick_lists, reconcile, roster_key,
-    save_mappings,
+    load_mappings, load_school_aliases, mapping_key, normalize, payment_school_code, pick_lists, reconcile,
+    roster_key, save_mappings, save_school_aliases,
 )
 
 
@@ -78,7 +78,7 @@ class PaymentsApp:
         self.mapping_path = crm_dir / "crm-mappings.json"
         self.mappings = load_mappings(self.mapping_path)
         self.school_alias_path = crm_dir / "school-aliases.json"
-        self.school_aliases = load_mappings(self.school_alias_path)
+        self.school_aliases, self.alias_school_names = load_school_aliases(self.school_alias_path)
         self.alias_school = None
         self.confirmed = {}
         self.saved: Path | None = None
@@ -169,9 +169,12 @@ class PaymentsApp:
         tk.Label(toolbar, textvariable=self.crm_label, bg=WHITE, fg=MUTED, anchor="w",
                  width=1, font=("Segoe UI", 10)).grid(
                     row=2, column=1, columnspan=3, sticky="ew", padx=(0, 12), pady=(8, 0))
-        self.compare_button = ttk.Button(toolbar, text="Сверка с должниками", command=self.show_comparison,
+        crm_actions = tk.Frame(toolbar, bg=WHITE)
+        crm_actions.grid(row=2, column=4, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(crm_actions, text="Сокращения школ…", command=self.show_school_aliases).pack(side="left", padx=(0, 8))
+        self.compare_button = ttk.Button(crm_actions, text="Сверка с должниками", command=self.show_comparison,
                                          state="disabled")
-        self.compare_button.grid(row=2, column=4, columnspan=2, sticky="e", pady=(8, 0))
+        self.compare_button.pack(side="left")
 
         metrics = tk.Frame(body, bg=BG)
         metrics.pack(fill="x", pady=12)
@@ -963,6 +966,33 @@ class PaymentsApp:
                 self.school_progress_nodes.add(node)
                 self.render_progress(node)
 
+    def show_school_aliases(self):
+        if not self.school_aliases:
+            messagebox.showinfo("Сокращения школ", "Выберите школу или класс, введите сокращение "
+                                "в поле «Сокращение в amoCRM» и нажмите «Сохранить».", parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Сохранённые сокращения школ")
+        dialog.geometry("800x400")
+        dialog.minsize(475, 240)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        content = ttk.Frame(dialog, padding=12)
+        content.pack(fill="both", expand=True)
+        list_frame = ttk.Frame(content)
+        list_frame.pack(fill="both", expand=True)
+        tree = add_tree(list_frame, columns=("school", "alias"), show="headings", selectmode="browse")
+        tree.heading("school", text="Школа", anchor="w")
+        tree.heading("alias", text="Сокращение", anchor="w")
+        tree.column("school", width=580, minwidth=280)
+        tree.column("alias", width=175, minwidth=125, stretch=False)
+        current_names = {normalize(school.name): school.name for school in self.report.schools} if self.report else {}
+        for key, alias in sorted(self.school_aliases.items()):
+            tree.insert("", "end", values=(self.alias_school_names.get(key, current_names.get(key, key)), alias))
+        ttk.Button(content, text="Закрыть", command=dialog.destroy).pack(anchor="e", pady=(8, 0))
+        tree.focus_set()
+
     def show_school_alias(self, school):
         if school == self.alias_school:
             return
@@ -991,20 +1021,27 @@ class PaymentsApp:
         key = normalize(self.alias_school)
         alias = " ".join(self.school_alias.get().split())
         self.school_alias.set(alias)
-        if self.school_aliases.get(key, "") == alias:
+        alias_changed = self.school_aliases.get(key, "") != alias
+        if not alias_changed and (not alias or key in self.alias_school_names):
             return True
         aliases = self.school_aliases.copy()
+        names = self.alias_school_names.copy()
         if alias:
             aliases[key] = alias
+            names[key] = self.alias_school
         else:
             aliases.pop(key, None)
+            names.pop(key, None)
         try:
-            save_mappings(self.school_alias_path, aliases)
+            save_school_aliases(self.school_alias_path, aliases, names)
         except OSError:
             messagebox.showerror("Сокращение в amoCRM", "Не удалось сохранить сокращение школы.", parent=self.root)
             return False
         self.school_aliases = aliases
+        self.alias_school_names = names
         self.update_alias_status()
+        if not alias_changed:
+            return True
         if not alias:
             self.alias_status.configure(text="✓ Сброшено", fg=TEAL)
         self.crm = None

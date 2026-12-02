@@ -8,7 +8,10 @@ from openpyxl import Workbook, load_workbook
 
 from excel_report import save_report
 from payments import ClassPayments, DailyReport, ImportErrorXlsx, Payment, SchoolPayments, read_payments
-from reconciliation import class_reconciliation, load_mappings, mapping_key, read_crm, reconcile, save_mappings
+from reconciliation import (
+    class_reconciliation, load_mappings, load_school_aliases, mapping_key, normalize,
+    payment_school_code, read_crm, reconcile, save_mappings, save_school_aliases,
+)
 
 
 DAY = date(2026, 11, 30)
@@ -37,6 +40,21 @@ class ReconciliationTests(unittest.TestCase):
         with_workbook.save(path)
         with_workbook.close()
         return read_crm(path)
+
+    def test_school_aliases_keep_existing_entries_and_original_names(self):
+        path = self.folder / "school-aliases.json"
+        school = "г.о. Щёлково, Монино СОШ № 24"
+        key = normalize(school)
+        save_mappings(path, {"школа 101": "М_101"})
+        aliases, names = load_school_aliases(path)
+        self.assertEqual(({"школа 101": "М_101"}, {}), (aliases, names))
+
+        aliases[key] = "Щ_24"
+        names[key] = school
+        save_school_aliases(path, aliases, names)
+        self.assertEqual((aliases, names), load_school_aliases(path))
+        self.assertEqual(aliases, load_mappings(path))
+        self.assertEqual("щ_24", payment_school_code(school, aliases))
 
     def test_strict_new_year_scope_and_debt_precedence(self):
         crm = self.crm(
