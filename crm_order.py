@@ -11,6 +11,7 @@ ORDER_TASK = re.compile(
 )
 NUMBERED_MARKER = r"[.)](?:[^\S\n]+|(?=$|[a-zа-яё?…*_(\[]))"
 NUMBERED_LINE = re.compile(rf"^\s*(\d{{1,3}}){NUMBERED_MARKER}", re.I)
+COMPACT_NUMBERED_LINE = re.compile(r"^(\d{1,3})(?=[А-ЯЁA-Z][а-яёa-z])")
 INLINE_NUMBER = re.compile(rf"(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
 DEBT_HEADING = re.compile(r"^[*_\"«]*(?:список\s+должников\b|должники\b|долг\b)[*_\"»]*[\s:：.–—-]*", re.I)
 RESULT_HEADING = re.compile(r"^результат(?: выполнения)?\s*:?$", re.I)
@@ -90,7 +91,7 @@ def roster_blocks(value, grade="", *, initial_heading=""):
                 continue
         if not rows and RESULT_HEADING.fullmatch(line):
             continue
-        numbered = NUMBERED_LINE.match(line)
+        numbered = NUMBERED_LINE.match(line) or COMPACT_NUMBERED_LINE.match(line)
         bullet = BULLET_LINE.match(line)
         if numbered or bullet:
             if (numbered and int(numbered[1]) <= last_number) or (rows and not marked):
@@ -103,7 +104,8 @@ def roster_blocks(value, grade="", *, initial_heading=""):
                 first_number = int(numbered[1]) if numbered else 0
             marked = True
             last_number = int(numbered[1]) if numbered else 0
-            rows.append(line[bullet.end():] if bullet else NUMBERED_LINE.sub("", line).strip())
+            marker = bullet or numbered
+            rows.append(line[marker.end():].strip())
         elif not marked and (heading or not parse_people([line]).unrecognized):
             rows.append(line)
         else:

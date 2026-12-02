@@ -425,6 +425,27 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(("Иванов Иван (замазать синяк)",), view.credited)
         self.assertEqual(("Петров Пётр", "Сидоров Антон + сестра"), view.debtors)
 
+    def test_compact_first_number_keeps_student_in_task_roster(self):
+        order = "1Сидорова Анна\n2.Иванов Иван\n3. Петров Пётр"
+        task = {"entity_id": 1, "entity_type": "leads", "text": order}
+        crm = FixtureCrm([self.target], tasks=(task,), feed=f"Внести заказ\n{order}")
+        deal = crm.read_card("1").as_deal()
+        self.assertEqual(("Сидорова Анна", "Иванов Иван", "Петров Пётр"), deal.order_people)
+        view = class_reconciliation(reconcile(self.report, crm.search(self.report, {}).as_crm()).rows)
+        self.assertEqual(("Иванов Иван",), view.credited)
+        self.assertEqual(("Сидорова Анна", "Петров Пётр"), view.debtors)
+
+    def test_class_roster_keeps_numbered_people_but_not_trailing_instruction(self):
+        roster = ("1Б\n1.Иванов Иван\n2. Сидорова Анна + Сидорова Мария 3Д\n"
+                  "3. Петров Пётр + учитель 4 класса (дедушка)\n"
+                  "+ Фото учителя на сайт школы — убрать пятно")
+        crm = FixtureCrm([self.target], [Note("10", roster, 1)],
+                         tasks=({"entity_id": 1, "entity_type": "leads", "result": {"text": roster}},))
+        deal = crm.read_card("1").as_deal()
+        self.assertEqual(("Иванов Иван", "Сидорова Анна + Сидорова Мария 3Д",
+                          "Петров Пётр + учитель 4 класса (дедушка)"), deal.order_people)
+        self.assertIn("сохранено строк — 2", deal.order_issue)
+
     def test_one_paste_separates_order_and_debt(self):
         order, raw = parse_pasted_rosters(
             "1б (3 чел)\r\n1.Иванов Иван 2.Петров Пётр\r\n3.Сидоров Антон + сестра\r\n"
