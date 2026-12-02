@@ -2,7 +2,7 @@ import re
 from html import unescape
 from html.parser import HTMLParser
 
-from reconciliation import EMPTY_DEBT, class_key, normalize, parse_people
+from reconciliation import EMPTY_DEBT, NOTE_EVENT, class_key, normalize, parse_people
 
 
 ORDER_TASK = re.compile(
@@ -12,9 +12,10 @@ ORDER_TASK = re.compile(
 NUMBERED_MARKER = r"[.)](?:[^\S\n]+|(?=$|[a-zа-яё?…*_(\[]))"
 NUMBERED_LINE = re.compile(rf"^\s*(\d{{1,3}}){NUMBERED_MARKER}", re.I)
 INLINE_NUMBER = re.compile(rf"(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
-DEBT_HEADING = re.compile(r"^[*_\"«]*(?:список\s+должников\b|долг\b)[*_\"»]*[\s:：.–—-]*", re.I)
+DEBT_HEADING = re.compile(r"^[*_\"«]*(?:список\s+должников\b|должники\b|долг\b)[*_\"»]*[\s:：.–—-]*", re.I)
 RESULT_HEADING = re.compile(r"^результат(?: выполнения)?\s*:?$", re.I)
 BULLET_LINE = re.compile(r"^[-–—•●▪*]\s+")
+CLASS_COUNT = re.compile(r"\s*\(\s*\d+\s*(?:чел(?:овек[а]?)?\.?|участник\w*)?\s*\)\s*:?$", re.I)
 
 
 class TaskText(HTMLParser):
@@ -62,12 +63,16 @@ def roster_blocks(value, grade="", *, initial_heading=""):
     rows = []
     marked = False
     last_number = 0
+    first_number = 0
     blocks = []
 
     def finish():
-        plain_names = (len(rows) >= 2 and not parse_people(rows).unrecognized
+        plain_names = (not marked and len(rows) >= 2 and not parse_people(rows).unrecognized
                        and all(len(row.split()) >= 2 for row in rows))
-        if rows and (heading or marked or plain_names):
+        numbered_roster = marked and first_number in (0, 1) and not (
+            len(rows) == 1 and NOTE_EVENT.search(normalize(rows[0]))
+        )
+        if rows and (heading or numbered_roster or plain_names):
             if heading == "Долг" and normalize("\n".join(rows)).strip(" .") in EMPTY_DEBT:
                 blocks.append("Долг: нет")
             else:
@@ -75,10 +80,11 @@ def roster_blocks(value, grade="", *, initial_heading=""):
 
     for line in task_lines(value):
         debt = DEBT_HEADING.match(line)
-        if debt or ORDER_TASK.search(normalize(line)) or (grade and class_key(line) == grade):
+        heading_grade = class_key(CLASS_COUNT.sub("", line).rstrip(" :"))
+        if debt or ORDER_TASK.search(normalize(line)) or (grade and heading_grade == grade):
             finish()
             heading = "Долг" if debt else "Список на заказ"
-            rows, marked, last_number = [], False, 0
+            rows, marked, last_number, first_number = [], False, 0, 0
             line = line[debt.end():] if debt else ""
             if not line:
                 continue
@@ -92,6 +98,9 @@ def roster_blocks(value, grade="", *, initial_heading=""):
                     finish()
                     heading = ""
                 rows = []
+                marked = False
+            if not marked:
+                first_number = int(numbered[1]) if numbered else 0
             marked = True
             last_number = int(numbered[1]) if numbered else 0
             rows.append(line[bullet.end():] if bullet else NUMBERED_LINE.sub("", line).strip())
@@ -99,9 +108,40 @@ def roster_blocks(value, grade="", *, initial_heading=""):
             rows.append(line)
         else:
             finish()
-            rows, heading, marked, last_number = [], "", False, 0
+            rows, heading, marked, last_number, first_number = [], "", False, 0, 0
     finish()
     return tuple(blocks)
+
+
+def parse_pasted_people(value):
+    """Read the rows of one manually supplied roster, keeping ambiguous entries."""
+    rows = []
+    for line in task_lines(value):
+        if not rows:
+            if debt := DEBT_HEADING.match(line):
+                line = line[debt.end():]
+            elif ORDER_TASK.match(line) or class_key(CLASS_COUNT.sub("", line).rstrip(" :")):
+                continue
+        if line:
+            rows.append(BULLET_LINE.sub("", line))
+    if normalize("\n".join(rows)).strip(" .") in EMPTY_DEBT:
+        rows = []
+    return parse_people(rows)
+
+
+def parse_pasted_rosters(value):
+    lines = task_lines(value)
+    headers = [index for index, line in enumerate(lines) if DEBT_HEADING.match(line)]
+    if len(headers) != 1:
+        raise ValueError("Добавьте одну строку «Долг:» между списком на заказ и списком должников.")
+    index = headers[0]
+    order = parse_pasted_people("\n".join(lines[:index]))
+    if not order.people:
+        raise ValueError("Добавьте участников списка на заказ перед строкой «Долг:».")
+    debt_heading = DEBT_HEADING.match(lines[index])
+    if index == len(lines) - 1 and not lines[index][debt_heading.end():].strip():
+        raise ValueError("Укажите должников после заголовка или напишите «Долг: нет».")
+    return order, "\n".join(lines[index:])
 
 
 def task_roster_blocks(description, result="", grade=""):

@@ -17,12 +17,14 @@ from playwright.sync_api import Error as BrowserError
 
 from class_progress import ClassProgress
 from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
+from crm_order import parse_pasted_people, parse_pasted_rosters
 from edit_dialogs import ListDialog, PaymentDialog, SchoolAliasDialog
 from excel_report import save_report
 from payments import DailyReport, ImportErrorXlsx, key as payment_key, read_payments
 from reconciliation import (
-    CONFIRMED_MATCHES, DEBT, SCHOOL_NAMES_KEY, ClassReconciliation, class_key, class_reconciliation, deal_key, parse_people,
-    load_mappings, load_school_aliases, mapping_key, normalize, payment_school_code, pick_lists, reconcile,
+    CONFIRMED_MATCHES, RETAINED_ROWS, SCHOOL_NAMES_KEY, ClassReconciliation, Deal,
+    class_key, class_reconciliation, deal_key, load_mappings, load_school_aliases,
+    mapping_key, match_payment, normalize, payment_school_code, reconcile,
     roster_key, save_mappings, save_school_aliases,
 )
 
@@ -274,11 +276,12 @@ class PaymentsApp:
         self.remove_debtors_button = ttk.Button(debt_actions, text="Убрать выбранных", command=self.remove_debtors)
         self.remove_debtors_button.pack(side="left", padx=(0, 4))
         for section, tab in (("order", order_tab), ("raw", crm_debt_tab), ("result", debt_actions)):
-            button = ttk.Button(tab, text="Редактировать…", command=lambda key=section: self.edit_list(key))
-            if section == "result":
-                button.pack(side="left")
-            else:
-                button.pack(side="bottom", anchor="w", pady=(5, 0))
+            actions = tab
+            if section != "result":
+                actions = ttk.Frame(tab)
+                actions.pack(side="bottom", fill="x", pady=(5, 0))
+            button = ttk.Button(actions, text="Редактировать…", command=lambda key=section: self.edit_list(key))
+            button.pack(side="left")
             self.list_buttons[section] = button
         self.crm_debt_text = self.build_readonly_text(crm_debt_tab)
         self.debt_caption = ttk.Label(debt_tab)
@@ -298,6 +301,9 @@ class PaymentsApp:
         self.open_deal_button = ttk.Button(class_actions, text="Открыть в amoCRM",
                                            command=self.open_selected_deal, state="disabled")
         self.open_deal_button.pack(side="left", padx=5)
+        self.paste_rosters_button = ttk.Button(class_actions, text="Вставить заказ и долг…",
+                                              command=self.paste_rosters)
+        self.paste_rosters_button.pack(side="left")
         self.class_warnings_frame = tk.Frame(right, bg="#FFF2D6", padx=8, pady=4)
         self.class_warnings_title = tk.Label(self.class_warnings_frame, bg="#FFF2D6", fg="#65400D",
                                              font=("Segoe UI Semibold", 10))
@@ -1225,10 +1231,16 @@ class PaymentsApp:
                                 (self.report.day, "class", roster_key(school_name, groups[0].label)))
             if deal:
                 rows = tuple(self.rows_by_deal.get(deal.deal_id, ()))
+            elif any((self.current_key, section) in self.list_edits for section in ("order", "raw")):
+                deal = self.apply_roster_edits(
+                    Deal("", title, "", class_key(groups[0].label), "", ()), self.current_key,
+                )
+                rows = tuple(match_payment(payment, (deal,)) for payment in groups[0].payments)
             view = class_reconciliation(rows, deal)
             self.render_rosters(view)
+            selected_rows = {row.payment.order_id: row for row in rows}
             for payment in groups[0].payments:
-                row = self.rows_by_order.get(payment.order_id)
+                row = selected_rows.get(payment.order_id)
                 if row is None:
                     continue
                 credited = (view.can_copy and row.status in CONFIRMED_MATCHES and row.matched_name in view.credited
@@ -1258,7 +1270,7 @@ class PaymentsApp:
             self.debt_caption.configure(text=caption)
             self.show_class_warnings(())
             return
-        people_on_order = self.list_edits.get((self.current_key, "order"), view.order_people)
+        people_on_order = view.order_people
         if (self.current_key, "order") in self.list_edits:
             order = f"Список изменён вручную · участников: {len(people_on_order)}"
         elif people_on_order:
@@ -1268,7 +1280,7 @@ class PaymentsApp:
         else:
             order = "Нужно сопоставить карточку класса."
         self.order_caption.configure(text=order)
-        if view.deal:
+        if view.deal and view.deal.deal_id:
             notes = view.deal.debt_notes
             caption = (f"Исходный долг · сделка {view.deal.deal_id}" if notes else
                        f"Список «Долг» отсутствует в карточке · сделка {view.deal.deal_id}")
@@ -1303,7 +1315,8 @@ class PaymentsApp:
         card = self.selected_crm_card()
         enabled = not self.crm_busy and card and not card.read_error and len(card.debts) <= 1 and view.can_copy
         self.write_debt_button.state(["!disabled"] if enabled else ["disabled"])
-        self.open_deal_button.state(["!disabled"] if not self.crm_busy and view and view.deal else ["disabled"])
+        self.open_deal_button.state(["!disabled"] if not self.crm_busy and view and view.deal and view.deal.deal_id
+                                    else ["disabled"])
 
     def selected_crm_card(self):
         view = self.class_view
@@ -1415,18 +1428,37 @@ class PaymentsApp:
                     self.list_edits.setdefault((target, section), self.list_edits.pop((source, section)))
 
     def edited_deal(self, deal):
-        key = self.list_key(deal.deal_id)
+        return self.apply_roster_edits(deal, self.list_key(deal.deal_id))
+
+    def apply_roster_edits(self, deal, key):
         order = self.list_edits.get((key, "order"))
         raw = self.list_edits.get((key, "raw"))
         if order is not None:
-            deal = replace(deal, order_people=order, order_issue="")
+            issue = f"{RETAINED_ROWS} — {order.unrecognized} (Список на заказ)" if order.unrecognized else ""
+            deal = replace(deal, order_people=order.people, order_issue=issue)
             if deal.source != "Долг" and not deal.debt_notes:
-                deal = replace(deal, source="Список на заказ", people=order, list_issue="")
+                deal = replace(deal, source="Список на заказ", people=order.people, list_issue=issue)
         if raw is not None:
-            note = raw if DEBT.match(raw) else f"Долг:\n{raw}" if raw else "Долг: нет"
-            source, people, issue, _, _ = pick_lists([note], deal.class_code)
-            deal = replace(deal, source=source, people=people, list_issue=issue, debt_notes=(note,))
+            people = parse_pasted_people(raw)
+            issue = f"{RETAINED_ROWS} — {people.unrecognized} (Долг)" if people.unrecognized else ""
+            deal = replace(deal, source="Долг", people=people.people, list_issue=issue)
         return deal
+
+    def paste_rosters(self):
+        if self.paste_rosters_button.instate(["disabled"]):
+            return
+        key = self.current_key
+        edited = ListDialog(
+            self.root, "Вставить заказ и долг", "", parser=parse_pasted_rosters,
+            hint="Вставьте участников заказа, затем строку «Долг:» и список должников. "
+                 "Если должников нет, напишите «Долг: нет».",
+        ).result
+        if edited is not None:
+            _, (order, raw) = edited
+            self.list_edits[(key, "order")] = order
+            self.list_edits[(key, "raw")] = raw
+            self.list_edits.pop((key, "result"), None)
+            self.apply_list_edits()
 
     def edit_list(self, section):
         if self.list_buttons[section].instate(["disabled"]):
@@ -1438,18 +1470,21 @@ class PaymentsApp:
         else:
             tree = self.order_names if section == "order" else self.debt_names
             initial = "\n".join(str(tree.set(row, "name")) for row in tree.get_children())
-        edited = ListDialog(self.root, titles[section], initial, raw=section == "raw",
+        edited = ListDialog(self.root, titles[section], initial,
                             can_reset=key in self.list_edits).result
         if edited is None:
             return
         applied, text = edited
         if applied:
             if section == "result":
-                self.store_manual_debtors(parse_people(text.splitlines()).people)
+                self.store_manual_debtors(parse_pasted_people(text).people)
             else:
-                self.list_edits[key] = text if section == "raw" else parse_people(text.splitlines()).people
+                self.list_edits[key] = text if section == "raw" else parse_pasted_people(text)
         else:
             self.list_edits.pop(key, None)
+        self.apply_list_edits()
+
+    def apply_list_edits(self):
         self.saved = None
         self.open_button.state(["disabled"])
         self.refresh_class_browser()
@@ -1466,7 +1501,7 @@ class PaymentsApp:
         for button, enabled in ((self.add_payment_button, active), (self.edit_payment_button, has_row),
                                 (self.delete_payment_button, has_row), (self.reset_payments_button, can_reset)):
             button.state(["!disabled"] if enabled else ["disabled"])
-        for button in self.list_buttons.values():
+        for button in (*self.list_buttons.values(), self.paste_rosters_button):
             button.state(["!disabled"] if self.current_key and not self.crm_busy else ["disabled"])
         can_remove = (self.current_key and not self.crm_busy and self.class_view and self.class_view.can_copy
                       and bool(self.debt_names.selection()))

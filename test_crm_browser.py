@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import Error as BrowserError, sync_playwright
 
 from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, CrmHttpError, Note, card_id
-from crm_order import roster_blocks
+from crm_order import parse_pasted_people, parse_pasted_rosters, roster_blocks
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
 from reconciliation import class_reconciliation, load_mappings, mapping_key, normalize, reconcile, save_mappings
 
@@ -410,6 +410,32 @@ class BrowserCrmTest(unittest.TestCase):
         deal = crm.search(self.report, {}).as_crm().deals[0]
         self.assertEqual(("Иванов Иван + Анна", "???", "Петров Пётр"), deal.order_people)
         self.assertIn("сохранено строк — 1", deal.order_issue)
+
+    def test_payment_comment_does_not_conflict_with_class_roster(self):
+        order = Note("10", "1б (3 чел)\n1.Иванов Иван (замазать синяк)\n"
+                     "2.Петров Пётр\n3.Сидоров Антон + сестра", 1)
+        comment = Note("11", "2.Петров Пётр - оплатил как 1б", 2)
+        first_row_comment = Note("12", "1.Иванов Иван - оплата", 2)
+        crm = FixtureCrm([self.target], [order, comment, first_row_comment])
+        deal = crm.read_card("1").as_deal()
+        self.assertEqual(("Иванов Иван (замазать синяк)", "Петров Пётр", "Сидоров Антон + сестра"),
+                         deal.order_people)
+        self.assertFalse(deal.order_issue)
+        view = class_reconciliation(reconcile(self.report, crm.search(self.report, {}).as_crm()).rows)
+        self.assertEqual(("Иванов Иван (замазать синяк)",), view.credited)
+        self.assertEqual(("Петров Пётр", "Сидоров Антон + сестра"), view.debtors)
+
+    def test_one_paste_separates_order_and_debt(self):
+        order, raw = parse_pasted_rosters(
+            "1б (3 чел)\r\n1.Иванов Иван 2.Петров Пётр\r\n3.Сидоров Антон + сестра\r\n"
+            "Список должников:\r\n• Петров Пётр\r\n2.Сидоров Антон + сестра"
+        )
+        self.assertEqual(("Иванов Иван", "Петров Пётр", "Сидоров Антон + сестра"), order.people)
+        self.assertEqual(("Петров Пётр", "Сидоров Антон + сестра"), parse_pasted_people(raw).people)
+        self.assertFalse(parse_pasted_people(parse_pasted_rosters("Иванов Иван\nДолг: нет")[1]).people)
+        for invalid in ("Иванов Иван", "Иванов Иван\nДолг:", "Долг:\nИванов Иван"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_pasted_rosters(invalid)
 
     def test_concurrent_edit_refreshes_without_writing(self):
         crm = FixtureCrm([self.target], [Note("20", "Долг:\n1. Иванов Иван", 1)])

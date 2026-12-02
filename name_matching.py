@@ -165,11 +165,15 @@ def score_person(payer: tuple[str, ...], person: tuple[str, ...]) -> tuple[int, 
     return 0, ""
 
 
-def match_names(raw: str, people: tuple[str, ...], order_people: tuple[str, ...] = ()) -> NameMatch:
+def match_names(raw: str, people: tuple[str, ...], order_people: tuple[str, ...] = (), *,
+                roster_name=None) -> NameMatch:
     payer, multiple_fields = payment_tokens(raw)
+    def roster_tokens(person):
+        return name_tokens(roster_name(person) if roster_name else person)
+
     scored = []
     for person in people:
-        score, reason = score_person(payer, name_tokens(person))
+        score, reason = score_person(payer, roster_tokens(person))
         if score:
             scored.append((score, person, reason))
     scored.sort(key=lambda item: -item[0])
@@ -182,16 +186,16 @@ def match_names(raw: str, people: tuple[str, ...], order_people: tuple[str, ...]
     if multiple_fields:
         return NameMatch("", "В оплате несколько имён или лишние данные", "Проверьте, кому относится платёж", suggestions)
     # The complete order may expose namesakes absent from the current debt list.
-    roster_tokens = name_tokens(person)
-    same_surname = len(roster_tokens) == 1 and sum(
-        roster_tokens[0] in split_patronymic(name_tokens(other))[0] for other in order_people
+    tokens = roster_tokens(person)
+    same_surname = len(tokens) == 1 and sum(
+        tokens[0] in split_patronymic(roster_tokens(other))[0] for other in order_people
     ) > 1
     tied = len(scored) > 1 and scored[1][0] == top
     conflicting_single = top == 90 and sum(score >= 75 for score, _, _ in scored) > 1
     entered, patronymic = split_patronymic(payer)
-    remaining = set(entered).difference(roster_tokens)
+    remaining = set(entered).difference(tokens)
     extra_candidate = top == 100 and not patronymic and any(
-        score >= 90 and remaining.intersection(name_tokens(other)) for score, other, _ in scored[1:]
+        score >= 90 and remaining.intersection(roster_tokens(other)) for score, other, _ in scored[1:]
     )
     if tied or same_surname or conflicting_single or extra_candidate:
         return NameMatch("", "Несколько возможных участников", "Однозначный выбор по ФИО невозможен", suggestions)

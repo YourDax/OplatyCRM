@@ -75,35 +75,63 @@ class SchoolAliasDialog(simpledialog.Dialog):
 
 
 class ListDialog(simpledialog.Dialog):
-    def __init__(self, parent, title, text, *, raw=False, can_reset=False):
+    def __init__(self, parent, title, text, *, can_reset=False, parser=None, hint=None):
         self.text = text
-        self.raw = raw
         self.can_reset = can_reset
+        self.parser = parser
+        self.hint = hint or "Вставьте список целиком. Поддерживаются строки с нумерацией."
         super().__init__(parent, title)
 
     def body(self, frame):
-        if not self.raw:
-            ttk.Label(frame, text="Один участник на строку. Можно вставить весь список.").pack(anchor="w", pady=(0, 5))
+        ttk.Label(frame, text=self.hint, wraplength=430).pack(anchor="w", pady=(0, 5))
         scroll = ttk.Scrollbar(frame)
         scroll.pack(side="right", fill="y")
         self.editor = tk.Text(frame, width=55, height=15, wrap="word", undo=True, yscrollcommand=scroll.set)
         self.editor.pack(side="left", fill="both", expand=True)
         self.editor.insert("1.0", self.text)
+        self.editor.bind("<Control-KeyPress-a>", self.select_all)
         scroll.configure(command=self.editor.yview)
         return self.editor
 
     def buttonbox(self):
         bar = ttk.Frame(self, padding=8)
         ttk.Button(bar, text="Применить", command=self.ok).pack(side="left")
+        ttk.Button(bar, text="Вставить из буфера", command=self.paste_list).pack(side="left", padx=6)
         if self.can_reset:
             ttk.Button(bar, text="Восстановить исходное", command=self.reset).pack(side="left", padx=6)
         ttk.Button(bar, text="Отмена", command=self.cancel).pack(side="right")
         bar.pack(fill="x")
         self.bind("<Escape>", self.cancel)
 
+    def select_all(self, _event=None):
+        self.editor.tag_add("sel", "1.0", "end-1c")
+        return "break"
+
+    def paste_list(self):
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if not text.strip():
+            messagebox.showwarning("Вставка списка", "В буфере обмена нет текста.", parent=self)
+            return
+        self.editor.delete("1.0", "end")
+        self.editor.insert("1.0", text)
+        self.editor.focus_set()
+
     def reset(self):
         self.result = (False, "")
         self.cancel()
 
+    def validate(self):
+        self.value = self.editor.get("1.0", "end-1c").strip()
+        if self.parser is not None:
+            try:
+                self.value = self.parser(self.value)
+            except ValueError as error:
+                messagebox.showwarning("Вставка списков", str(error), parent=self)
+                return False
+        return True
+
     def apply(self):
-        self.result = (True, self.editor.get("1.0", "end-1c").strip())
+        self.result = (True, self.value)

@@ -23,6 +23,7 @@ DEAL_BRANCH = re.compile(r"\s*[-–—]\s*(?:сп|до)\s*\d+$", re.I)
 DEBT = re.compile(r"^\s*долг\b[\s:.–—-]*", re.I)
 NUMBERED = re.compile(r"^\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-яё]))", re.I)
 NOTE_EVENT = re.compile(r"\b(?:оплат\w*|предоплат\w*|добавить|заменить|добавил\w*)\b")
+PHOTO_COMMENT = re.compile(r"\s+\((?:замазать|заретушировать|ретушь|убрать)\b[^()]*\)\s*$", re.I)
 LATIN_LETTERS = str.maketrans("abcehkmoptxy", "авсенкмортху")
 EMPTY_DEBT = {"нет", "нет долга", "нет долгов", "долгов нет", "0", "все оплатили", "все оплачено"}
 CONFIRMED_MATCHES = {"Совпали имя и фамилия", "Однозначная фамилия в списке", "Подтверждено менеджером"}
@@ -186,6 +187,11 @@ def recognized_person(text: str) -> bool:
     return bool(NAME_RE.fullmatch(name) and not NOTE_EVENT.search(name))
 
 
+def roster_name(text: str) -> str:
+    name = PHOTO_COMMENT.sub("", text)
+    return name if len(name.split()) >= 2 else text
+
+
 def parse_people(lines: list[str]) -> NoteList:
     people = []
     unrecognized = 0
@@ -194,7 +200,7 @@ def parse_people(lines: list[str]) -> NoteList:
         if not raw:
             continue
         body = NUMBERED.sub("", raw).strip()
-        if all(recognized_person(part) for part in body.split("+")):
+        if all(recognized_person(part) for part in roster_name(body).split("+")):
             people.append(body.strip(" .,;"))
         else:
             people.append(body or "[Имя не указано]")
@@ -362,8 +368,8 @@ def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> Reconciliat
     deal = candidates[0]
     if deal.list_issue and not deal.people:
         return ReconciliationRow(payment, deal, "", deal.list_issue)
-    people = tuple(person for person in deal.people if recognized_person(person))
-    match = match_names(payment.name, people, deal.order_people)
+    people = tuple(person for person in deal.people if recognized_person(roster_name(person)))
+    match = match_names(payment.name, people, deal.order_people, roster_name=roster_name)
     status = match.status
     detail = match.reason
     if payment.quantity and payment.quantity > 1:
