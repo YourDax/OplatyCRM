@@ -17,6 +17,7 @@ REQUIRED = (
     "школа", "класс", "класс_буква", "name", "orderid",
     "price", "currency", "payment status", "sent",
 )
+PAYMENT_EXPORT_COLUMNS = (*REQUIRED[:4], "сумма заказа", "дата оплаты")
 PRODUCT_LINE = re.compile(r"(\d+)\s*[xх×]\s*\d+(?:[.,]\d+)?\s*=", re.IGNORECASE)
 
 
@@ -189,19 +190,35 @@ def read_payments(path: Path) -> PaymentFile:
     matched = False
     closest = set()
     try:
-        for sheet in workbook.worksheets:
+        for sheet_index, sheet in enumerate(workbook.worksheets, 1):
             sheet.reset_dimensions()
             rows = iter(sheet.values)
             columns = {key(value): i for i, value in enumerate(next(rows, ())) if clean(value)}
-            if len(set(REQUIRED) & columns.keys()) > len(closest):
-                closest = set(REQUIRED) & columns.keys()
-            if not all(name in columns for name in REQUIRED):
+            found = set(REQUIRED) & columns.keys()
+            if len(found) > len(closest):
+                closest = found
+            payment_export = (
+                all(name in columns for name in PAYMENT_EXPORT_COLUMNS)
+                and not found.intersection(REQUIRED[4:])
+            )
+            if len(found) != len(REQUIRED) and not payment_export:
                 continue
             matched = True
             for index, row in enumerate(rows, 2):
                 if all(value is None for value in row):
                     continue
                 fields = {name: row[i] for name, i in columns.items() if i < len(row)}
+                if payment_export:
+                    # The payment-date export has one row per payment and no order ID.
+                    fields = {
+                        **fields,
+                        "orderid": f"xlsx-payment-{sheet_index}-{index}",
+                        "price": fields.get("сумма заказа"),
+                        "sent": fields.get("дата оплаты"),
+                        "currency": "RUB",
+                        "payment status": "Paid",
+                        "products": None,
+                    }
                 read_row(fields, sheet.title, index, orders, review)
     except (OSError, BadZipFile, KeyError, ValueError) as error:
         raise ImportErrorXlsx("Не удалось прочитать данные из книги Excel.") from error

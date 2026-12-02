@@ -86,6 +86,22 @@ class PaymentTests(unittest.TestCase):
         with self.assertRaisesRegex(ImportErrorXlsx, "price"):
             read_payments(self.source([], headers=("школа", "sent")))
 
+    def test_payment_date_export_without_order_metadata(self):
+        headers = ("Name", "Phone", "Сумма заказа", "класс", "Класс_буква", "школа", "Дата оплаты")
+        paid = ("Иванов Иван", "", 1400, 3, "А", "Школа № 1", datetime(2026, 11, 30, 18))
+        source = self.source([
+            paid, paid, (*paid[:-1], datetime(2026, 12, 1)),
+            (*paid[:2], 645, *paid[3:]), (None, *paid[1:]),
+        ], headers)
+        data = read_payments(source)
+        report = data.report(DAY)
+        self.assertEqual((report.count, report.total), (2, 2800))
+        payments = report.schools[0].classes[0].payments
+        self.assertEqual(len({payment.order_id for payment in payments}), 2)
+        self.assertTrue(all(payment.quantity is None for payment in payments))
+        self.assertEqual([issue.row for issue in report.review], [6])
+        self.assertEqual(data.report(date(2026, 12, 1)).count, 1)
+
     def test_workbook_navigation_formulas_and_text_cells(self):
         source = self.source([
             payment_row("1", школа="=Тест: [школа]", Name="=Фамилия Имя"),
