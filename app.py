@@ -77,6 +77,7 @@ class PaymentsApp:
         crm_dir = local_dir / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
         self.mapping_path = crm_dir / "crm-mappings.json"
         self.mappings = load_mappings(self.mapping_path)
+        self.deal_cache_path = crm_dir / "crm-deal-cache.json"
         self.school_alias_path = crm_dir / "school-aliases.json"
         self.school_aliases, self.alias_school_names = load_school_aliases(self.school_alias_path)
         self.alias_school = None
@@ -526,7 +527,8 @@ class PaymentsApp:
             if reopen:
                 self.browser_crm.open()
             if report and report.count:
-                return self.browser_crm.search(report, mappings, aliases)
+                cached_deals = load_mappings(self.deal_cache_path)
+                return self.browser_crm.search(report, mappings, aliases, cached_deals=cached_deals, refresh=reopen)
             self.browser_crm.open_pipeline()
             return CrmSnapshot(())
 
@@ -535,7 +537,21 @@ class PaymentsApp:
                 self.search_crm()
                 return
             self.accept_snapshot(snapshot, report)
-            self.crm_label.set(f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}")
+            status = f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}"
+            if snapshot.cache_updates:
+                cached_deals = load_mappings(self.deal_cache_path)
+                updated_deals = cached_deals.copy()
+                for key, id_ in snapshot.cache_updates:
+                    if id_ is None:
+                        updated_deals.pop(key, None)
+                    else:
+                        updated_deals[key] = id_
+                if updated_deals != cached_deals:
+                    try:
+                        save_mappings(self.deal_cache_path, updated_deals)
+                    except OSError:
+                        status += " · не удалось сохранить найденные сделки"
+            self.crm_label.set(status)
 
         def failed():
             if (self.report is not report or self.school_aliases != aliases) and self.report and self.report.count:

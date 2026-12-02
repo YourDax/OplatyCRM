@@ -1,14 +1,15 @@
 import unittest
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error as BrowserError, sync_playwright
 
-from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, Note, card_id
+from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, CrmHttpError, Note, card_id
 from crm_order import roster_blocks
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
-from reconciliation import class_reconciliation, mapping_key, normalize, reconcile
+from reconciliation import class_reconciliation, load_mappings, mapping_key, normalize, reconcile, save_mappings
 
 
 def lead(id_, title, pipeline=7, tagged=True):
@@ -54,7 +55,10 @@ class FixtureCrm(BrowserCrm):
                    "params": {"text": item.text}, "updated_at": item.updated_at}
 
     def request(self, path):
-        return self.leads[path.rsplit("/", 1)[-1]]
+        item = self.leads.get(path.rsplit("/", 1)[-1])
+        if item is None:
+            raise CrmHttpError(404)
+        return item
 
     def read_feed_lists(self, grade):
         messages = (self.feed,) if isinstance(self.feed, str) else self.feed
@@ -109,6 +113,55 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(["1"], [card.id for card in snapshot.cards])
         self.assertEqual("/leads/detail/1", crm.navigated[-1])
 
+    def test_saved_id_skips_search_in_next_session_and_reads_current_notes(self):
+        key = mapping_key(self.payment)
+        first = FixtureCrm([self.target]).search(self.report, {})
+        self.assertEqual(((key, "1"),), first.cache_updates)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "crm-deal-cache.json"
+            save_mappings(path, dict(first.cache_updates))
+            notes = [Note("10", "Список\n1. Иванов Иван", 1)]
+            crm = FixtureCrm([self.target], notes)
+            snapshot = crm.search(self.report, {}, cached_deals=load_mappings(path))
+        self.assertEqual([], crm.school_queries)
+        self.assertEqual(["/leads/detail/1"], crm.navigated)
+        self.assertEqual((notes[0],), snapshot.cards[0].notes)
+        self.assertEqual((), snapshot.cache_updates)
+
+    def test_stale_id_falls_back_to_search(self):
+        key = mapping_key(self.payment)
+        for stale in (None, lead(1, "НГ 2б 1101-сп1"), lead(1, "НГ 1б 1101-сп1", tagged=False)):
+            with self.subTest(stale=stale):
+                replacement = lead(2, "НГ 1б 1101-сп2")
+                crm = FixtureCrm([stale, replacement] if stale else [replacement])
+                snapshot = crm.search(self.report, {}, cached_deals={key: "1"})
+                self.assertEqual(["1101"], crm.school_queries)
+                self.assertEqual(["2"], [card.id for card in snapshot.cards])
+                self.assertEqual(((key, "2"),), snapshot.cache_updates)
+                self.assertEqual((), snapshot.issues)
+
+    def test_new_class_search_when_other_class_is_cached(self):
+        payment = Payment(self.payment.school, "2", "б", "Петров Пётр", 1400, 1, "2")
+        school = SchoolPayments(payment.school, (*self.report.schools[0].classes, ClassPayments("2б", (payment,))))
+        report = DailyReport(self.report.day, (school,), ())
+        crm = FixtureCrm([self.target, lead(2, "НГ 2б 1101-сп1"), lead(3, "НГ 1б 1101-сп2")])
+        snapshot = crm.search(report, {}, cached_deals={mapping_key(self.payment): "1"})
+        self.assertEqual(["1101"], crm.school_queries)
+        self.assertEqual(["1", "2"], [card.id for card in snapshot.cards])
+        self.assertEqual(((mapping_key(payment), "2"),), snapshot.cache_updates)
+
+    def test_refresh_discards_ambiguous_cache_and_manual_choice_takes_priority(self):
+        key = mapping_key(self.payment)
+        crm = FixtureCrm([self.target, lead(2, "НГ 1б 1101-сп2")])
+        snapshot = crm.search(self.report, {}, cached_deals={key: "1"}, refresh=True)
+        self.assertEqual(["1", "2"], [card.id for card in snapshot.cards])
+        self.assertEqual(((key, None),), snapshot.cache_updates)
+        crm.school_queries.clear()
+        snapshot = crm.search(self.report, {key: "2"}, cached_deals={key: "1"}, refresh=True)
+        self.assertEqual([], crm.school_queries)
+        self.assertEqual(["2"], [card.id for card in snapshot.cards])
+        self.assertEqual((), snapshot.cache_updates)
+
     def test_school_alias_drives_search_and_reconciliation(self):
         school = "Ногинск центр образования"
         payment = Payment(school, "1", "б", "Иванов Иван", 1400, 1, "1")
@@ -143,7 +196,7 @@ class BrowserCrmTest(unittest.TestCase):
         snapshot = crm.search(report, {}, aliases)
         self.assertEqual(["щ_24", "24"], crm.school_queries)
         self.assertEqual(["1"], [card.id for card in snapshot.cards])
-        self.assertEqual(["щ_24"], parse_qs(urlsplit(crm.navigated[1]).query)["term"])
+        self.assertEqual(["щ_24"], parse_qs(urlsplit(crm.navigated[0]).query)["term"])
         self.assertEqual("1", reconcile(report, snapshot.as_crm(), school_aliases=aliases).rows[0].deal.deal_id)
 
     def test_duplicates_require_choice_and_saved_mapping_does_not_fall_back(self):

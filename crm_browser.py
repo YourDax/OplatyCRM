@@ -11,7 +11,7 @@ from playwright.sync_api import Error as BrowserError, expect, sync_playwright
 from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_blocks
 from reconciliation import (
     DEBT, PREFIX, CrmFile, Deal, DealIssue, class_key, deal_key,
-    mapping_key, normalize, payment_school_code, pick_lists,
+    normalize, payment_school_code, pick_lists, roster_key,
 )
 
 
@@ -108,6 +108,7 @@ class Card:
 class CrmSnapshot:
     cards: tuple[Card, ...]
     issues: tuple[DealIssue, ...] = ()
+    cache_updates: tuple[tuple[str, str | None], ...] = ()
 
     def as_crm(self):
         return CrmFile(tuple(card.as_deal() for card in self.cards), self.issues)
@@ -267,7 +268,7 @@ class BrowserCrm:
                 return
             page_number += 1
 
-    def open_pipeline(self):
+    def ensure_pipeline(self):
         if not self.pipeline_id:
             result = self.request("/api/v4/leads/pipelines")
             pipelines = (result or {}).get("_embedded", {}).get("pipelines", ())
@@ -275,6 +276,9 @@ class BrowserCrm:
             if len(matches) != 1:
                 raise CrmError(f"В аккаунте не удалось однозначно найти «{PIPELINE}».")
             self.pipeline_id = matches[0]
+
+    def open_pipeline(self):
+        self.ensure_pipeline()
         self.navigate(f"/leads/list/pipeline/{self.pipeline_id}")
 
     def allowed(self, lead):
@@ -362,45 +366,81 @@ class BrowserCrm:
                         .some(element => element.getClientRects().length);
             }""", arg=count, timeout=5000)
 
-    def search(self, report, mappings, school_aliases=None):
-        self.open_pipeline()
+    def search(self, report, mappings, school_aliases=None, *, cached_deals=None, refresh=False):
+        self.ensure_pipeline()
+        cached_deals = cached_deals or {}
         headers = {}
-        issues = []
-        mapped = set()
+        cards = {}
+        read_cards = {}
+        errors = {}
+        manual_ids = set()
+        cache_updates = {}
+
+        def read(id_):
+            if id_ not in read_cards and id_ not in errors:
+                self.check_stop()
+                try:
+                    read_cards[id_] = self.read_card(id_)
+                except CrmError as error:
+                    errors[id_] = str(error)
+            return read_cards.get(id_)
+
         for school in report.schools:
             school_code = payment_school_code(school.name, school_aliases)
-            grades = {class_key(group.label) for group in school.classes} - {""}
-            mapped.update(mappings[mapping_key(group.payments[0])]
-                          for group in school.classes if group.payments
-                          and mapping_key(group.payments[0]) in mappings)
-            if not school_code or not grades:
+            pending = {}
+            for group in school.classes:
+                grade = class_key(group.label)
+                key = roster_key(school.name, group.label)
+                manual_id = mappings.get(key)
+                if manual_id:
+                    manual_ids.add(manual_id)
+                    if card := read(manual_id):
+                        cards[card.id] = card
+                        continue
+                if not school_code or not grade:
+                    continue
+                if not manual_id and not refresh and (id_ := cached_deals.get(key)):
+                    card = read(id_) if re.fullmatch(r"[0-9]+", id_) else None
+                    if card and deal_key(card.title, school_code) == (school_code, grade):
+                        cards[card.id] = card
+                        continue
+                pending.setdefault(grade, []).append((key, manual_id))
+            if not pending:
                 continue
             query = urlencode({"skip_filter": "Y", "term": school_code})
             self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{query}")
+            grades = set(pending)
             found = self.find_school_leads(school_code, grades, school_code, headers)
             # The CRM search can tokenize a short code at the separator.
-            if grades - found and (number := re.fullmatch(r"[^\W\d_]+[_-](\d+)", school_code)):
-                self.find_school_leads(school_code, grades, number[1], headers)
-        cards = []
-        for id_ in sorted(headers.keys() | mapped):
-            self.check_stop()
-            try:
-                cards.append(self.read_card(id_))
-            except CrmError as error:
-                if id_ in headers:
-                    cards.append(Card(id_, headers[id_], (), str(error)))
-                issues.append(DealIssue(id_, headers.get(id_, ""), str(error)))
-        return CrmSnapshot(tuple(cards), tuple(issues))
+            if grades - found.keys() and (number := re.fullmatch(r"[^\W\d_]+[_-](\d+)", school_code)):
+                for grade, ids in self.find_school_leads(school_code, grades, number[1], headers).items():
+                    found.setdefault(grade, set()).update(ids)
+            for grade, groups in pending.items():
+                ids = found.get(grade, set())
+                for id_ in sorted(ids):
+                    card = read(id_)
+                    cards[id_] = card if card else Card(id_, headers[id_], (), errors[id_])
+                unique = read_cards.get(next(iter(ids))) if len(ids) == 1 else None
+                if unique and deal_key(unique.title, school_code) != (school_code, grade):
+                    unique = None
+                for key, manual_id in groups:
+                    if not manual_id and (unique or key in cached_deals):
+                        cache_updates[key] = unique.id if unique else None
+
+        issues = tuple(DealIssue(id_, headers.get(id_, ""), errors[id_])
+                       for id_ in sorted((headers.keys() | manual_ids) & errors.keys()))
+        return CrmSnapshot(tuple(cards[id_] for id_ in sorted(cards)), issues, tuple(cache_updates.items()))
 
     def find_school_leads(self, school_code, grades, query, headers):
-        found = set()
+        found = {}
         for lead in self.pages("/api/v4/leads", "leads", query=query, **{"filter[pipeline_id]": self.pipeline_id}):
             if not self.allowed(lead):
                 continue
             code, grade = deal_key(lead["name"], school_code)
             if code == school_code and grade in grades:
-                headers[str(lead["id"])] = lead["name"]
-                found.add(grade)
+                id_ = str(lead["id"])
+                headers[id_] = lead["name"]
+                found.setdefault(grade, set()).add(id_)
         return found
 
     def open_card(self, id_):
