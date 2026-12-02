@@ -1,13 +1,14 @@
 import unittest
 from datetime import date
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error as BrowserError, sync_playwright
 
 from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, Note, card_id
 from crm_order import feed_order_blocks
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
-from reconciliation import class_reconciliation, mapping_key, reconcile
+from reconciliation import class_reconciliation, mapping_key, normalize, reconcile
 
 
 def lead(id_, title, pipeline=7, tagged=True):
@@ -123,6 +124,26 @@ class BrowserCrmTest(unittest.TestCase):
                 self.assertEqual(expected, comparison.rows[0].deal.deal_id)
         crm.search(self.report, {}, {self.payment.school.casefold(): "  "})
         self.assertEqual("1101", crm.school_queries[-1])
+
+    def test_numeric_query_finds_exact_multipletter_class_alias(self):
+        class TokenizingCrm(FixtureCrm):
+            def pages(self, path, key, **params):
+                if key == "leads" and params["query"] == "щ_24":
+                    self.school_queries.append(params["query"])
+                    return
+                yield from super().pages(path, key, **params)
+
+        school = "г.о. Щёлково, пгт. Монино СОШ №24"
+        payment = Payment(school, "1", "МК", "Иванов Иван", 1400, 1, "1")
+        report = DailyReport(self.report.day, (SchoolPayments(school, (ClassPayments("1 МК", (payment,)),)),), ())
+        crm = TokenizingCrm([lead(1, "НГ 1мк Щ_24-сп2"), lead(2, "НГ 1м Щ_24-сп2"),
+                             lead(3, "НГ 1мк Щ_240-сп2"), lead(4, "НГ 1мк М_24-сп2")])
+        aliases = {normalize(school): "Щ_24"}
+        snapshot = crm.search(report, {}, aliases)
+        self.assertEqual(["щ_24", "24"], crm.school_queries)
+        self.assertEqual(["1"], [card.id for card in snapshot.cards])
+        self.assertEqual(["щ_24"], parse_qs(urlsplit(crm.navigated[1]).query)["term"])
+        self.assertEqual("1", reconcile(report, snapshot.as_crm(), school_aliases=aliases).rows[0].deal.deal_id)
 
     def test_duplicates_require_choice_and_saved_mapping_does_not_fall_back(self):
         crm = FixtureCrm([self.target, lead(2, "НГ 1б 1101-сп2")])

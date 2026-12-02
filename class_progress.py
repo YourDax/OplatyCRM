@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing, contextmanager
+from datetime import datetime
 from pathlib import Path
 
 
@@ -34,3 +35,26 @@ class ClassProgress:
                 database.executemany(
                     "DELETE FROM processed_classes WHERE (day, source, school, class_name) = (?, ?, ?, ?)", records
                 )
+
+    def remember_report(self, source, day):
+        with self.database() as database:
+            self.create_history(database)
+            database.execute("""
+                INSERT INTO recent_reports VALUES (?, ?, ?)
+                ON CONFLICT(path, day) DO UPDATE SET opened_at = excluded.opened_at
+            """, (str(source), day.isoformat(), datetime.now().astimezone().isoformat()))
+
+    def recent_reports(self):
+        with self.database() as database:
+            self.create_history(database)
+            return database.execute("""
+                SELECT path, day, opened_at FROM recent_reports ORDER BY julianday(opened_at) DESC, rowid DESC
+            """).fetchall()
+
+    @staticmethod
+    def create_history(database):
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS recent_reports (
+                path TEXT NOT NULL, day TEXT NOT NULL, opened_at TEXT NOT NULL, PRIMARY KEY (path, day)
+            )
+        """)

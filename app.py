@@ -63,6 +63,7 @@ class PaymentsApp:
         self.crm_report = None
         self.crm_connected = False
         self.crm_busy = False
+        self.school_search_pending = False
         self.payment_edits = {}
         self.list_edits = {}
         self.base_report = None
@@ -147,6 +148,8 @@ class PaymentsApp:
         toolbar.pack(fill="x")
         self.choose_button = ttk.Button(toolbar, text="Загрузить оплаты…", command=self.choose_file)
         self.choose_button.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 10))
+        ttk.Button(toolbar, text="История…", command=self.show_history).grid(
+            row=0, column=3, sticky="ew", padx=(8, 14))
         toolbar.columnconfigure(1, weight=1)
         self.filename_widget = tk.Label(toolbar, textvariable=self.file_label, bg=WHITE, fg=INK,
                                         anchor="w", width=1, font=("Segoe UI", 10))
@@ -213,7 +216,11 @@ class PaymentsApp:
         alias_entry = ttk.Entry(self.alias_frame, textvariable=self.school_alias, width=20)
         alias_entry.pack(side="left", padx=(0, 8))
         alias_entry.bind("<Return>", lambda _event: self.save_school_alias())
-        ttk.Button(self.alias_frame, text="Сохранить", command=self.save_school_alias).pack(side="left")
+        self.alias_button = ttk.Button(self.alias_frame, text="Сохранить", command=self.save_school_alias)
+        self.alias_button.pack(side="left")
+        self.alias_status = tk.Label(self.alias_frame, bg=WHITE, fg=MUTED, font=("Segoe UI Semibold", 10))
+        self.alias_status.pack(side="left", padx=(8, 0))
+        self.school_alias.trace_add("write", self.update_alias_status)
         self.tabs = ttk.Notebook(right)
         self.tabs.pack(fill="both", expand=True)
         comparison_tab = ttk.Frame(self.tabs, padding=4)
@@ -349,6 +356,10 @@ class PaymentsApp:
             return
         self.base_report = self.data.report(day)
         self.render(self.report_with_payment_edits())
+        try:
+            self.class_progress.remember_report(self.source, day)
+        except (OSError, sqlite3.Error):
+            self.status.set(f"{self.status.get()}  ·  Не удалось обновить историю.")
 
     def choose_file(self):
         if self.choose_button.instate(["disabled"]):
@@ -358,20 +369,71 @@ class PaymentsApp:
         if path:
             self.load(Path(path))
 
-    def load(self, path: Path):
-        self.source = path
+    def show_history(self):
+        try:
+            reports = self.class_progress.recent_reports()
+        except (OSError, sqlite3.Error):
+            messagebox.showerror("История", "Не удалось прочитать историю отчётов.", parent=self.root)
+            return
+        if not reports:
+            messagebox.showinfo("История", "История появится после загрузки выгрузки оплат.", parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("История отчётов")
+        dialog.geometry("900x380")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        content = ttk.Frame(dialog, padding=12)
+        content.pack(fill="both", expand=True)
+        list_frame = ttk.Frame(content)
+        list_frame.pack(fill="both", expand=True)
+        tree = add_tree(list_frame, columns=("day", "path", "opened"), show="headings", selectmode="browse")
+        for column, heading, width in (
+            ("day", "Дата оплат", 100), ("path", "Файл выгрузки", 580), ("opened", "Открыт", 150),
+        ):
+            tree.heading(column, text=heading, anchor="w")
+            tree.column(column, width=width, stretch=column == "path")
+        for index, (path, day, opened_at) in enumerate(reports):
+            tree.insert("", "end", iid=str(index), values=(
+                f"{date.fromisoformat(day):%d.%m.%Y}", path,
+                f"{datetime.fromisoformat(opened_at):%d.%m.%Y %H:%M}",
+            ))
+
+        def reopen(_event=None):
+            selection = tree.selection()
+            if not selection or self.choose_button.instate(["disabled"]):
+                return
+            source, day, _ = reports[int(selection[0])]
+            path = Path(source)
+            if not path.is_file():
+                messagebox.showerror("История", f"Файл выгрузки недоступен.\n{path}", parent=dialog)
+                return
+            dialog.destroy()
+            self.load(path, day=date.fromisoformat(day))
+
+        tree.bind("<Double-1>", reopen)
+        tree.bind("<Return>", reopen)
+        tree.selection_set("0")
+        tree.focus("0")
+        tree.focus_set()
+        ttk.Button(content, text="Открыть отчёт", command=reopen).pack(anchor="e", pady=(8, 0))
+
+    def load(self, path: Path, *, day: date | None = None):
+        self.source = path.absolute()
         self.confirmed.clear()
         self.payment_edits.clear()
         self.list_edits.clear()
         self.base_report = None
         self.data = None
+        if day is not None:
+            self.day.set(day.strftime("%d.%m.%Y"))
         self.saved = None
         self.open_button.state(["disabled"])
         self.render(None)
         self.choose_button.state(["disabled"])
         self.file_label.set(path.name)
         self.status.set("Читаем выгрузку Excel…")
-        future = self.pool.submit(read_payments, path)
+        future = self.pool.submit(read_payments, self.source)
         self.root.after(70, lambda: self.finish_load(future))
 
     def finish_load(self, future):
@@ -393,6 +455,8 @@ class PaymentsApp:
 
     def connect_crm(self):
         if self.crm_busy:
+            return
+        if not self.save_school_alias(restart=False):
             return
         if self.crm_connected:
             self.search_crm(reopen=True)
@@ -442,12 +506,15 @@ class PaymentsApp:
             self.update_comparison_button()
             self.update_write_button()
             self.update_edit_buttons()
+            if self.school_search_pending and not self.crm_busy:
+                self.search_crm()
 
         self.root.after(70, finish)
 
     def search_crm(self, *, reopen=False):
         if self.crm_busy:
             return
+        self.school_search_pending = False
         report = self.report
         mappings = self.mappings.copy()
         aliases = self.school_aliases.copy()
@@ -906,14 +973,26 @@ class PaymentsApp:
         else:
             self.alias_frame.pack_forget()
 
-    def save_school_alias(self):
+    def update_alias_status(self, *_):
         if not self.alias_school:
             return
+        saved = self.school_aliases.get(normalize(self.alias_school), "")
+        current = " ".join(self.school_alias.get().split())
+        if current != saved:
+            self.alias_status.configure(text="Не сохранено", fg="#8A5500")
+        elif saved:
+            self.alias_status.configure(text="✓ Сохранено", fg=TEAL)
+        else:
+            self.alias_status.configure(text="", fg=MUTED)
+
+    def save_school_alias(self, *, restart=True):
+        if not self.alias_school:
+            return True
         key = normalize(self.alias_school)
         alias = " ".join(self.school_alias.get().split())
         self.school_alias.set(alias)
         if self.school_aliases.get(key, "") == alias:
-            return
+            return True
         aliases = self.school_aliases.copy()
         if alias:
             aliases[key] = alias
@@ -923,8 +1002,11 @@ class PaymentsApp:
             save_mappings(self.school_alias_path, aliases)
         except OSError:
             messagebox.showerror("Сокращение в amoCRM", "Не удалось сохранить сокращение школы.", parent=self.root)
-            return
+            return False
         self.school_aliases = aliases
+        self.update_alias_status()
+        if not alias:
+            self.alias_status.configure(text="✓ Сброшено", fg=TEAL)
         self.crm = None
         self.crm_snapshot = CrmSnapshot(())
         self.confirmed.clear()
@@ -933,8 +1015,12 @@ class PaymentsApp:
         self.refresh_class_browser()
         self.update_comparison_button()
         self.status.set(f"Сокращение в amoCRM сохранено: {alias}" if alias else "Восстановлен обычный поиск школы.")
-        if self.crm_connected:
-            self.search_crm()
+        if restart and self.crm_connected:
+            if self.crm_busy:
+                self.school_search_pending = True
+            else:
+                self.search_crm()
+        return True
 
     def collect_warnings(self, comparison):
         warnings = []
@@ -959,8 +1045,9 @@ class PaymentsApp:
         selection = self.schools.selection()
         self.current_class = self.current_key = None
         school_node = selection[0] if selection else ""
-        report_school = school_node in self.groups and not self.schools.parent(school_node)
-        self.show_school_alias(self.groups[school_node][0] if report_school else None)
+        if school_node in self.groups:
+            school_node = self.schools.parent(school_node) or school_node
+        self.show_school_alias(self.groups[school_node][0] if school_node in self.groups else None)
         if not selection:
             self.render_rosters(None)
             return

@@ -38,7 +38,7 @@ def class_key(label: str) -> str:
     text = normalize(label)
     text = re.sub(r'[«»"„“”\']', "", text)
     text = re.sub(r"\bкласс\b", "", text).strip()
-    match = re.fullmatch(r"(\d{1,2})\s*(?:(\d{1,2})\s*)?[- ]*([a-zа-я])(\d*)", text)
+    match = re.fullmatch(r"(\d{1,2})\s*(?:(\d{1,2})\s*)?[- ]*([a-zа-я]{1,3})(\d*)", text)
     if match and (not match[2] or match[1] == match[2]):
         return match[1] + match[3].translate(LATIN_LETTERS) + match[4]
     group = re.search(r"\b(?:группа|гр\.?|детский сад)\b", text)

@@ -350,14 +350,12 @@ class BrowserCrm:
                           and mapping_key(group.payments[0]) in mappings)
             if not school_code or not grades:
                 continue
-            term = f"НГ {school_code} {next(iter(grades))}" if len(grades) == 1 else school_code
-            self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{urlencode({'skip_filter': 'Y', 'term': term})}")
-            for lead in self.pages("/api/v4/leads", "leads", query=school_code):
-                if not self.allowed(lead):
-                    continue
-                code, grade = deal_key(lead["name"], school_code)
-                if code == school_code and grade in grades:
-                    headers[str(lead["id"])] = lead["name"]
+            query = urlencode({"skip_filter": "Y", "term": school_code})
+            self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{query}")
+            found = self.find_school_leads(school_code, grades, school_code, headers)
+            # The CRM search can tokenize a short code at the separator.
+            if grades - found and (number := re.fullmatch(r"[^\W\d_]+[_-](\d+)", school_code)):
+                self.find_school_leads(school_code, grades, number[1], headers)
         cards = []
         for id_ in sorted(headers.keys() | mapped):
             self.check_stop()
@@ -368,6 +366,17 @@ class BrowserCrm:
                     cards.append(Card(id_, headers[id_], (), str(error)))
                 issues.append(DealIssue(id_, headers.get(id_, ""), str(error)))
         return CrmSnapshot(tuple(cards), tuple(issues))
+
+    def find_school_leads(self, school_code, grades, query, headers):
+        found = set()
+        for lead in self.pages("/api/v4/leads", "leads", query=query, **{"filter[pipeline_id]": self.pipeline_id}):
+            if not self.allowed(lead):
+                continue
+            code, grade = deal_key(lead["name"], school_code)
+            if code == school_code and grade in grades:
+                headers[str(lead["id"])] = lead["name"]
+                found.add(grade)
+        return found
 
     def open_card(self, id_):
         self.check_stop()
