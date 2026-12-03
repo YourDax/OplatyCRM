@@ -12,7 +12,7 @@ ORDER_TASK = re.compile(
 NUMBERED_MARKER = r"[.)](?:[^\S\n]+|(?=$|[a-zа-яё?…*_(\[]))"
 NUMBERED_LINE = re.compile(rf"^\s*(\d{{1,3}}){NUMBERED_MARKER}", re.I)
 COMPACT_NUMBERED_LINE = re.compile(r"^(\d{1,3})(?=[А-ЯЁA-Z][а-яёa-z])")
-INLINE_NUMBER = re.compile(rf"(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
+INLINE_NUMBER = re.compile(rf"\(\s*\d+\s*\)|(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
 DEBT_HEADING = re.compile(r"^[*_\"«]*(?:список\s+должников\b|должники\b|долг\b)[*_\"»]*[\s:：.–—-]*", re.I)
 RESULT_HEADING = re.compile(r"^результат(?: выполнения)?\s*:?$", re.I)
 BULLET_LINE = re.compile(r"^[-–—•●▪*]\s+")
@@ -48,7 +48,9 @@ def task_lines(value):
     parser.close()
     lines = []
     for row in "".join(parser.parts).splitlines():
-        parts = [part.strip() for part in INLINE_NUMBER.split(row) if part.strip()]
+        # Skip parenthesized counts, which can otherwise look like a "3)" row marker.
+        boundaries = [0, *(match.start() for match in INLINE_NUMBER.finditer(row) if not match[0]), len(row)]
+        parts = [part for start, end in zip(boundaries, boundaries[1:]) if (part := row[start:end].strip())]
         if parts and BULLET_LINE.match(parts[0] + " "):
             if parts[0] in "-–—•●▪*" and len(parts) > 1:
                 parts.pop(0)

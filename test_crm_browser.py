@@ -440,6 +440,7 @@ class BrowserCrmTest(unittest.TestCase):
             "1б (3) Сидорова Анна\nИванов Иван\nПетров Пётр",
             "1б (3)\nСидорова Анна\n2.Иванов Иван\n3. Петров Пётр",
             "1б (3) Сидорова Анна\n2.Иванов Иван\n3. Петров Пётр",
+            "1б ( 3 ) Сидорова Анна 2) Иванов Иван 3) Петров Пётр",
         ):
             with self.subTest(roster=roster):
                 crm = FixtureCrm([self.target], [Note("10", roster, 1)])

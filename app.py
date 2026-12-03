@@ -854,12 +854,16 @@ class PaymentsApp:
                 self.crm_label.set("За выбранную дату нет оплат для сверки.")
 
     def refresh_class_browser(self):
+        def branch_states(parent="", path=()):
+            for node in self.schools.get_children(parent):
+                if self.schools.get_children(node):
+                    branch = (*path, self.schools.item(node, "text"))
+                    yield branch, node, self.schools.item(node, "open")
+                    yield from branch_states(node, branch)
+
         old_selection = self.schools.selection()
         saved = self.selection_key(old_selection[0]) if old_selection else None
-        school_open = {
-            self.groups[node][0]: self.schools.item(node, "open")
-            for node in self.schools.get_children() if node in self.groups
-        }
+        open_branches = {path: is_open for path, _, is_open in branch_states()}
         scroll_position = self.schools.yview()[0]
         self.groups.clear()
         self.progress_keys.clear()
@@ -889,8 +893,7 @@ class PaymentsApp:
         first_class = None
         for school in self.report.schools if self.report else ():
             node = self.schools.insert("", "end", text=school.name, values=(school.count,),
-                                       open=school_open.get(school.name, first_class is None and not school_open),
-                                       tags=("school",))
+                                       open=first_class is None, tags=("school",))
             self.groups[node] = (school.name, school.classes)
             for group in school.classes:
                 child = self.schools.insert(node, "end", text=group.label, values=(len(group.payments),))
@@ -902,14 +905,20 @@ class PaymentsApp:
             self.render_progress(node)
         if self.crm and self.report:
             self.add_crm_only_classes()
+        for path, node, _ in branch_states():
+            if path in open_branches:
+                self.schools.item(node, open=open_branches[path])
         selected = next((node for node in (*self.groups, *self.crm_classes) if self.selection_key(node) == saved), None)
-        if node_to_show := selected or first_class:
+        fallback = first_class
+        if first_class and not self.schools.item(self.schools.parent(first_class), "open"):
+            fallback = self.schools.parent(first_class)
+        if node_to_show := selected or fallback:
             self.schools.selection_set(node_to_show)
             self.schools.focus(node_to_show)
-            if selected is None or selected in self.crm_classes:
-                self.schools.see(node_to_show)
-            else:
+            if selected is not None:
                 self.schools.yview_moveto(scroll_position)
+            else:
+                self.schools.see(node_to_show)
             self.show_selection()
         else:
             self.show_school_alias(None)
