@@ -435,6 +435,20 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(("Иванов Иван",), view.credited)
         self.assertEqual(("Сидорова Анна", "Петров Пётр"), view.debtors)
 
+    def test_unpaid_first_student_is_kept_with_inline_heading_or_missing_number(self):
+        for roster in (
+            "1б (3) Сидорова Анна\nИванов Иван\nПетров Пётр",
+            "1б (3)\nСидорова Анна\n2.Иванов Иван\n3. Петров Пётр",
+            "1б (3) Сидорова Анна\n2.Иванов Иван\n3. Петров Пётр",
+        ):
+            with self.subTest(roster=roster):
+                crm = FixtureCrm([self.target], [Note("10", roster, 1)])
+                snapshot = crm.search(self.report, {})
+                view = class_reconciliation(reconcile(self.report, snapshot.as_crm()).rows)
+                self.assertEqual(("Сидорова Анна", "Иванов Иван", "Петров Пётр"), view.order_people)
+                self.assertEqual(("Иванов Иван",), view.credited)
+                self.assertEqual(("Сидорова Анна", "Петров Пётр"), view.debtors)
+
     def test_class_roster_keeps_numbered_people_but_not_trailing_instruction(self):
         roster = ("1Б\n1.Иванов Иван\n2. Сидорова Анна + Сидорова Мария 3Д\n"
                   "3. Петров Пётр + учитель 4 класса (дедушка)\n"
