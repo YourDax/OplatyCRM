@@ -10,11 +10,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from uuid import uuid4
 
 from playwright.sync_api import Error as BrowserError
 
+import updater
 from class_progress import ClassProgress
 from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
 from crm_order import parse_pasted_people, parse_pasted_rosters
@@ -55,7 +57,7 @@ def add_tree(parent, **options):
 class PaymentsApp:
     def __init__(self, root: tk.Tk, initial_file: Path | None = None):
         self.root = root
-        self.root.title("Оплаты по школам")
+        self.root.title(f"Оплаты по школам — {updater.VERSION}")
         self.root.geometry("1290x755")
         self.root.minsize(980, 590)
         self.root.configure(bg=BG)
@@ -1602,10 +1604,64 @@ class PaymentsApp:
         self.root.destroy()
 
 
-if __name__ == "__main__":
+def start_with_updates(root, initial_file):
+    root.title("Оплаты по школам")
+    root.geometry("390x100")
+    root.resizable(False, False)
+    root.protocol("WM_DELETE_WINDOW", lambda: None)
+    status = ttk.Label(root, text="Проверяю обновления…", anchor="center")
+    status.pack(fill="both", expand=True)
+    updates = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Oplati" / "updates"
+    messages = SimpleQueue()
+    pool = ThreadPoolExecutor(max_workers=1)
+    result = pool.submit(updater.select_version, updates, sys.argv[1:], messages.put)
+    pool.shutdown(wait=False)
+
+    def finish_check():
+        try:
+            while True:
+                status.configure(text=messages.get_nowait())
+        except Empty:
+            pass
+        if not result.done():
+            root.after(100, finish_check)
+            return
+        try:
+            started = result.result()
+        except OSError:
+            started = False
+        if started:
+            root.destroy()
+        else:
+            status.destroy()
+            root.resizable(True, True)
+            PaymentsApp(root, initial_file)
+
+    root.after(100, finish_check)
+
+
+def main():
+    frozen_windows = sys.platform == "win32" and getattr(sys, "frozen", False)
+    launch = os.environ.pop(updater.LAUNCH_ENV, None) if frozen_windows else None
+    if launch and not Path(launch).is_dir():
+        return
     if sys.platform == "win32":
         ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
     file_to_open = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    PaymentsApp(root, file_to_open)
+    if launch:
+        root.withdraw()
+        app = PaymentsApp(root, file_to_open)
+        if not updater.confirm_start(Path(launch)):
+            app.close()
+            return
+        root.deiconify()
+    elif frozen_windows:
+        start_with_updates(root, file_to_open)
+    else:
+        PaymentsApp(root, file_to_open)
     root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
