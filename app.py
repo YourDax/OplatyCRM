@@ -856,6 +856,11 @@ class PaymentsApp:
     def refresh_class_browser(self):
         old_selection = self.schools.selection()
         saved = self.selection_key(old_selection[0]) if old_selection else None
+        school_open = {
+            self.groups[node][0]: self.schools.item(node, "open")
+            for node in self.schools.get_children() if node in self.groups
+        }
+        scroll_position = self.schools.yview()[0]
         self.groups.clear()
         self.progress_keys.clear()
         self.school_progress_nodes.clear()
@@ -884,7 +889,8 @@ class PaymentsApp:
         first_class = None
         for school in self.report.schools if self.report else ():
             node = self.schools.insert("", "end", text=school.name, values=(school.count,),
-                                       open=first_class is None, tags=("school",))
+                                       open=school_open.get(school.name, first_class is None and not school_open),
+                                       tags=("school",))
             self.groups[node] = (school.name, school.classes)
             for group in school.classes:
                 child = self.schools.insert(node, "end", text=group.label, values=(len(group.payments),))
@@ -900,7 +906,10 @@ class PaymentsApp:
         if node_to_show := selected or first_class:
             self.schools.selection_set(node_to_show)
             self.schools.focus(node_to_show)
-            self.schools.see(node_to_show)
+            if selected is None or selected in self.crm_classes:
+                self.schools.see(node_to_show)
+            else:
+                self.schools.yview_moveto(scroll_position)
             self.show_selection()
         else:
             self.show_school_alias(None)
