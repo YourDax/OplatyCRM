@@ -856,8 +856,17 @@ class PaymentsApp:
                 self.crm_label.set("За выбранную дату нет оплат для сверки.")
 
     def refresh_class_browser(self):
+        def branch_states(parent="", path=()):
+            for node in self.schools.get_children(parent):
+                if self.schools.get_children(node):
+                    branch = (*path, self.schools.item(node, "text"))
+                    yield branch, node, self.schools.item(node, "open")
+                    yield from branch_states(node, branch)
+
         old_selection = self.schools.selection()
         saved = self.selection_key(old_selection[0]) if old_selection else None
+        open_branches = {path: is_open for path, _, is_open in branch_states()}
+        scroll_position = self.schools.yview()[0]
         self.groups.clear()
         self.progress_keys.clear()
         self.school_progress_nodes.clear()
@@ -898,11 +907,20 @@ class PaymentsApp:
             self.render_progress(node)
         if self.crm and self.report:
             self.add_crm_only_classes()
+        for path, node, _ in branch_states():
+            if path in open_branches:
+                self.schools.item(node, open=open_branches[path])
         selected = next((node for node in (*self.groups, *self.crm_classes) if self.selection_key(node) == saved), None)
-        if node_to_show := selected or first_class:
+        fallback = first_class
+        if first_class and not self.schools.item(self.schools.parent(first_class), "open"):
+            fallback = self.schools.parent(first_class)
+        if node_to_show := selected or fallback:
             self.schools.selection_set(node_to_show)
             self.schools.focus(node_to_show)
-            self.schools.see(node_to_show)
+            if selected is not None:
+                self.schools.yview_moveto(scroll_position)
+            else:
+                self.schools.see(node_to_show)
             self.show_selection()
         else:
             self.show_school_alias(None)

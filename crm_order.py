@@ -12,7 +12,7 @@ ORDER_TASK = re.compile(
 NUMBERED_MARKER = r"[.)](?:[^\S\n]+|(?=$|[a-zа-яё?…*_(\[]))"
 NUMBERED_LINE = re.compile(rf"^\s*(\d{{1,3}}){NUMBERED_MARKER}", re.I)
 COMPACT_NUMBERED_LINE = re.compile(r"^(\d{1,3})(?=[А-ЯЁA-Z][а-яёa-z])")
-INLINE_NUMBER = re.compile(rf"(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
+INLINE_NUMBER = re.compile(rf"\(\s*\d+\s*\)|(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
 DEBT_HEADING = re.compile(r"^[*_\"«]*(?:список\s+должников\b|должники\b|долг\b)[*_\"»]*[\s:：.–—-]*", re.I)
 RESULT_HEADING = re.compile(r"^результат(?: выполнения)?\s*:?$", re.I)
 BULLET_LINE = re.compile(r"^[-–—•●▪*]\s+")
@@ -48,7 +48,9 @@ def task_lines(value):
     parser.close()
     lines = []
     for row in "".join(parser.parts).splitlines():
-        parts = [part.strip() for part in INLINE_NUMBER.split(row) if part.strip()]
+        # Skip parenthesized counts, which can otherwise look like a "3)" row marker.
+        boundaries = [0, *(match.start() for match in INLINE_NUMBER.finditer(row) if not match[0]), len(row)]
+        parts = [part for start, end in zip(boundaries, boundaries[1:]) if (part := row[start:end].strip())]
         if parts and BULLET_LINE.match(parts[0] + " "):
             if parts[0] in "-–—•●▪*" and len(parts) > 1:
                 parts.pop(0)
@@ -82,11 +84,18 @@ def roster_blocks(value, grade="", *, initial_heading=""):
     for line in task_lines(value):
         debt = DEBT_HEADING.match(line)
         heading_grade = class_key(CLASS_COUNT.sub("", line).rstrip(" :"))
-        if debt or ORDER_TASK.search(normalize(line)) or (grade and heading_grade == grade):
+        inline_row = ""
+        if grade and heading_grade != grade:
+            prefix, separator, remainder = line.partition(")")
+            if separator and CLASS_COUNT.search(prefix + separator):
+                heading_grade = class_key(CLASS_COUNT.sub("", prefix + separator))
+                inline_row = remainder.lstrip(" :")
+        class_heading = bool(grade and heading_grade == grade)
+        if debt or ORDER_TASK.search(normalize(line)) or class_heading:
             finish()
             heading = "Долг" if debt else "Список на заказ"
             rows, marked, last_number, first_number = [], False, 0, 0
-            line = line[debt.end():] if debt else ""
+            line = line[debt.end():] if debt else inline_row if class_heading else ""
             if not line:
                 continue
         if not rows and RESULT_HEADING.fullmatch(line):
@@ -94,12 +103,16 @@ def roster_blocks(value, grade="", *, initial_heading=""):
         numbered = NUMBERED_LINE.match(line) or COMPACT_NUMBERED_LINE.match(line)
         bullet = BULLET_LINE.match(line)
         if numbered or bullet:
-            if (numbered and int(numbered[1]) <= last_number) or (rows and not marked):
-                if marked:
-                    finish()
-                    heading = ""
-                rows = []
-                marked = False
+            if numbered and int(numbered[1]) <= last_number:
+                finish()
+                rows, heading, marked = [], "", False
+            elif rows and not marked:
+                continues_numbering = (
+                    heading and numbered and int(numbered[1]) == len(rows) + 1
+                    and not parse_people(rows).unrecognized
+                )
+                if not continues_numbering:
+                    rows = []
             if not marked:
                 first_number = int(numbered[1]) if numbered else 0
             marked = True
