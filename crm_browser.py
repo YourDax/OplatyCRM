@@ -217,16 +217,16 @@ class BrowserCrm:
             return
         editor = self.page.locator("[data-oplati-draft]:visible")
         if editor.count() and editor.evaluate("(element) => (element.value ?? element.innerText).trim()"):
-            self.page.bring_to_front()
+            self.focus_tab(self.page)
             raise CrmError("Сохраните или закройте открытый черновик «Долг» в amoCRM.")
         self.draft_pending = False
 
-    def navigate(self, path):
+    def navigate(self, path, *, wait_until="domcontentloaded"):
         self.check_stop()
         if self.page is None or self.page.is_closed():
             raise CrmError("Окно amoCRM закрыто. Нажмите «Подключить amoCRM…».")
         self.ensure_no_draft()
-        response = self.page.goto(self.origin + path, wait_until="domcontentloaded")
+        response = self.page.goto(self.origin + path, wait_until=wait_until)
         if response and response.status >= 400:
             raise CrmHttpError(response.status)
 
@@ -443,17 +443,26 @@ class BrowserCrm:
                 found.setdefault(grade, set()).add(id_)
         return found
 
-    def open_card(self, id_):
+    @staticmethod
+    def focus_tab(tab):
+        try:
+            tab.bring_to_front()
+        except BrowserError:
+            # Bringing a live tab forward is optional once the requested action succeeded.
+            if tab.is_closed():
+                raise
+
+    def open_card(self, id_, *, wait_until="domcontentloaded"):
         self.check_stop()
         if not re.fullmatch(r"[0-9]+", id_):
             raise CrmError("Некорректный ID сделки.")
         if self.page is None or self.page.is_closed():
             self.open(dashboard=False)
         if not self.draft_pending or card_id(self.page.url, self.origin) != id_:
-            self.navigate(f"/leads/detail/{id_}")
+            self.navigate(f"/leads/detail/{id_}", wait_until=wait_until)
         if card_id(self.page.url, self.origin) != id_:
             raise CrmError("amoCRM не открыла выбранную карточку.")
-        self.page.bring_to_front()
+        self.focus_tab(self.page)
         return self.page
 
     def prepare_debt(self, original, text):
@@ -480,7 +489,7 @@ class BrowserCrm:
         }""")
         if actual.replace("\r\n", "\n").strip() != text.strip():
             raise CrmError("Проверьте текст в открытом редакторе amoCRM перед сохранением.")
-        tab.bring_to_front()
+        self.focus_tab(tab)
         return DraftResult(current, "Черновик заполнен. Проверьте его и сохраните в браузере.", True)
 
     @staticmethod

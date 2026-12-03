@@ -1348,7 +1348,7 @@ class PaymentsApp:
         if self.open_deal_button.instate(["disabled"]):
             return
         id_ = self.class_view.deal.deal_id
-        self.crm_job("Открываем карточку…", lambda: self.browser_crm.open_card(id_),
+        self.crm_job("Открываем карточку…", lambda: self.browser_crm.open_card(id_, wait_until="commit"),
                      lambda _tab: self.crm_label.set("Карточка открыта в браузере."))
 
     def write_debt(self):

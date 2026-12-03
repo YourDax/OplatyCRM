@@ -2,6 +2,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error as BrowserError, sync_playwright
@@ -70,6 +71,9 @@ class FixtureCrm(BrowserCrm):
 
     def bring_to_front(self):
         pass
+
+    def is_closed(self):
+        return False
 
     def edit_note(self, tab, note):
         return FixtureEditor(self.drafts, note.id)
@@ -213,7 +217,9 @@ class BrowserCrmTest(unittest.TestCase):
         snapshot = crm.search(self.report, {})
         view = class_reconciliation(reconcile(self.report, snapshot.as_crm()).rows)
         self.assertEqual(("Иванов Иван",), view.credited)
-        result = crm.prepare_debt(snapshot.cards[0], view.clipboard_text)
+        with patch.object(crm, "bring_to_front", side_effect=BrowserError("Could not activate tab")) as focus:
+            result = crm.prepare_debt(snapshot.cards[0], view.clipboard_text)
+        focus.assert_called_once()
         self.assertTrue(result.prepared)
         self.assertEqual([("20", "Долг:\n1. Петров Пётр + ???\n2. ???")], crm.drafts)
         self.assertEqual(snapshot.cards[0], result.card)
@@ -268,6 +274,27 @@ class BrowserCrmTest(unittest.TestCase):
             with self.assertRaises(CrmError):
                 crm.open_card("3")
             self.assertEqual(crm.context.pages, [page])
+
+    def test_open_card_accepts_committed_navigation_and_failed_focus(self):
+        crm = BrowserCrm(Path("unused"), origin="https://crm.test")
+        with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
+            crm.context = browser.new_context()
+            crm.context.route("https://crm.test/leads/detail/1", lambda route: route.fulfill(
+                content_type="text/html", body="<title>Карточка</title>",
+            ))
+            page = crm.context.new_page()
+            crm.use_existing_page()
+            with (
+                patch.object(page, "goto", wraps=page.goto) as goto,
+                patch.object(page, "bring_to_front", side_effect=BrowserError("Could not activate tab")) as focus,
+            ):
+                self.assertIs(crm.open_card("1", wait_until="commit"), page)
+            goto.assert_called_once_with("https://crm.test/leads/detail/1", wait_until="commit")
+            focus.assert_called_once()
+            self.assertEqual("1", card_id(page.url, crm.origin))
+            page.close()
+            with self.assertRaises(BrowserError):
+                crm.focus_tab(page)
 
     def test_creates_separate_note_from_order_roster(self):
         order = "Сделать: Внести заказ в ФМ и добавить примечание со списком из ТГ в сделку.\n1. Иванов Иван"
