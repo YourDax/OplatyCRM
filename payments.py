@@ -12,7 +12,9 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 
-TARIFFS = (1300, 1400, 1500, 1600)
+from payment_mode import PaymentMode
+
+
 REQUIRED = (
     "школа", "класс", "класс_буква", "name", "orderid",
     "price", "currency", "payment status", "sent",
@@ -54,13 +56,13 @@ def parse_amount(value: object) -> Decimal:
     raise ValueError("Некорректная сумма")
 
 
-def eligible(amount: Decimal) -> bool:
-    return (
-        amount.is_finite()
-        and amount > 0
-        and amount == amount.to_integral_value()
-        and any(amount == tariff // 2 or int(amount) % tariff == 0 for tariff in TARIFFS)
-    )
+def eligible(amount: Decimal, mode: PaymentMode = PaymentMode.NEW_YEAR) -> bool:
+    if not amount.is_finite() or amount <= 0 or amount != amount.to_integral_value():
+        return False
+    rubles = int(amount)
+    if mode is PaymentMode.VIGNETTES:
+        return any(rubles % (tariff // 2) == 0 for tariff in mode.tariffs)
+    return any(rubles == tariff // 2 or rubles % tariff == 0 for tariff in mode.tariffs)
 
 
 @dataclass(frozen=True)
@@ -74,9 +76,8 @@ class Payment:
     order_id: str
     payment_date_export: bool = False
 
-    @property
-    def is_single_tariff(self) -> bool:
-        return self.amount in TARIFFS and (
+    def is_single_tariff(self, mode: PaymentMode = PaymentMode.NEW_YEAR) -> bool:
+        return self.amount in mode.tariffs and (
             self.quantity == 1 or (self.quantity is None and self.payment_date_export)
         )
 
@@ -94,6 +95,10 @@ class SourceRow:
     payment: Payment | None
     signature: tuple
     error: str = ""
+    amount: Decimal | None = None
+
+    def belongs_to(self, mode: PaymentMode) -> bool:
+        return self.amount is None or eligible(self.amount, mode)
 
 
 @dataclass(frozen=True)
@@ -102,6 +107,7 @@ class Review:
     row: int
     order_id: str
     reason: str
+    amount: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,7 @@ class DailyReport:
     day: date
     schools: tuple[SchoolPayments, ...]
     review: tuple[Review, ...]
+    mode: PaymentMode = PaymentMode.NEW_YEAR
 
     @property
     def count(self) -> int:
@@ -148,11 +155,12 @@ class PaymentFile:
     orders: dict[str, list[SourceRow]]
     dated_review: tuple[tuple[date | None, Review], ...]
 
-    def report(self, day: date) -> DailyReport:
+    def report(self, day: date, mode: PaymentMode = PaymentMode.NEW_YEAR) -> DailyReport:
         groups = defaultdict(lambda: defaultdict(list))
-        review = [issue for row_day, issue in self.dated_review if row_day in (None, day)]
+        review = [issue for row_day, issue in self.dated_review
+                  if row_day in (None, day) and (issue.amount is None or eligible(issue.amount, mode))]
         for rows in self.orders.values():
-            selected = [row for row in rows if row.day == day and (row.payment or row.error)]
+            selected = [row for row in rows if row.day == day and (row.payment or row.error) and row.belongs_to(mode)]
             if not selected:
                 continue
             row = selected[0]
@@ -179,7 +187,7 @@ class PaymentFile:
                 ordered = sorted(entries, key=lambda p: (key(p.surname), key(p.name), p.order_id))
                 class_groups.append(ClassPayments(label, tuple(ordered)))
             schools.append(SchoolPayments(name, tuple(class_groups)))
-        return DailyReport(day, tuple(schools), tuple(sorted(review, key=lambda r: (r.sheet, r.row))))
+        return DailyReport(day, tuple(schools), tuple(sorted(review, key=lambda r: (r.sheet, r.row))), mode)
 
 
 def natural_key(text: str) -> tuple:
@@ -260,7 +268,7 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
     if status in ("paid", "") and currency in ("rub", ""):
         if amount is None:
             error = "Не удалось прочитать сумму price"
-        elif eligible(amount):
+        elif any(eligible(amount, mode) for mode in PaymentMode):
             missing = [
                 label for label, value in (
                     ("школа", school), ("класс", grade or letter), ("Name", name),
@@ -279,6 +287,6 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
         day, status, currency, amount, key(school), key(grade), key(letter), key(name), key(products),
     )
     if order_id:
-        orders[order_id].append(SourceRow(sheet, index, order_id, day, payment, signature, error))
+        orders[order_id].append(SourceRow(sheet, index, order_id, day, payment, signature, error, amount))
     elif error:
-        review.append((day, Review(sheet, index, order_id, error)))
+        review.append((day, Review(sheet, index, order_id, error, amount)))

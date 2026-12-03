@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +10,7 @@ from playwright.sync_api import Error as BrowserError, sync_playwright
 
 from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, CrmHttpError, Note, card_id
 from crm_order import parse_pasted_people, parse_pasted_rosters, roster_blocks
+from payment_mode import PaymentMode
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
 from reconciliation import class_reconciliation, load_mappings, mapping_key, normalize, reconcile, save_mappings
 
@@ -116,6 +118,50 @@ class BrowserCrmTest(unittest.TestCase):
         snapshot = crm.search(self.report, {})
         self.assertEqual(["1"], [card.id for card in snapshot.cards])
         self.assertEqual("/leads/detail/1", crm.navigated[-1])
+
+    def test_vignette_search_checks_mode_and_pipeline_on_each_route(self):
+        mode = PaymentMode.VIGNETTES
+        report = replace(self.report, mode=mode)
+        target = lead(2, "1б 1101-сп1", tagged=True)
+        other_school = lead(3, "1б 1102-сп1", tagged=False)
+        prefixed = lead(4, "НГ 1б 1101-сп1", tagged=False)
+        wrong_pipeline = lead(5, "1б 1101-сп1", pipeline=8)
+        crm = FixtureCrm((self.target, target, other_school, prefixed, wrong_pipeline))
+        key = mapping_key(self.payment)
+        snapshot = crm.search(report, {}, cached_deals={key: "1"})
+        card, = snapshot.cards
+        self.assertEqual(card.id, "2")
+        self.assertEqual(snapshot.cache_updates, ((key, "2"),))
+        self.assertEqual([card.id for card in crm.search(self.report, {}).cards], ["1"])
+        for id_ in ("1", "4", "5"):
+            with self.subTest(id=id_):
+                with self.assertRaisesRegex(CrmError, "Виньетки"):
+                    crm.read_card(id_, mode=mode)
+        manual = crm.search(report, {key: "1"})
+        self.assertEqual([card.id for card in manual.cards], ["2"])
+        self.assertEqual([issue.deal_id for issue in manual.issues], ["1"])
+        self.assertEqual(crm.read_card("3", mode=mode).id, "3")
+
+        crm.leads["2"] = lead(2, "НГ 1б 1101-сп1")
+        with self.assertRaisesRegex(CrmError, "Виньетки"):
+            crm.prepare_debt(card, "Долг: нет", mode=mode)
+        self.assertEqual(crm.drafts, [])
+
+    def test_vignette_debt_reconciliation_credits_only_full_single_tariff(self):
+        mode = PaymentMode.VIGNETTES
+        card = Card("2", "Автосделка: 1б 1101", (Note("10", "1. Иванов Иван\n2. Сидорова Анна", 1),))
+        first = replace(self.payment, amount=1290)
+        second = replace(self.payment, name="Сидорова Анна", amount=1935, order_id="2")
+        report = DailyReport(self.report.day, (SchoolPayments(first.school, (ClassPayments("1б", (first, second)),)),),
+                             (), mode)
+        crm = FixtureCrm((lead(2, "1б 1101", tagged=False),), notes=card.notes)
+        snapshot = crm.search(report, {})
+        comparison = reconcile(report, snapshot.as_crm())
+        result = class_reconciliation(comparison.rows, mode=mode)
+        self.assertEqual(result.credited, ("Иванов Иван",))
+        self.assertEqual(result.debtors, ("Сидорова Анна",))
+        self.assertTrue(crm.prepare_debt(snapshot.cards[0], result.clipboard_text, mode=mode).prepared)
+        self.assertIn("Сидорова Анна", crm.drafts[0][1])
 
     def test_saved_id_skips_search_in_next_session_and_reads_current_notes(self):
         key = mapping_key(self.payment)

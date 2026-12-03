@@ -7,7 +7,8 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
-from excel_report import save_report
+from excel_report import create_workbook, save_report
+from payment_mode import PaymentMode
 from payments import ImportErrorXlsx, eligible, read_payments
 
 
@@ -53,6 +54,46 @@ class PaymentTests(unittest.TestCase):
         for value in ("0", "-1400", "645", "1290", "1390", "1490", "2250", "1500.50", "NaN"):
             with self.subTest(value=value):
                 self.assertFalse(eligible(Decimal(value)))
+
+    def test_vignette_multiples_and_order_conflicts_in_both_modes(self):
+        mode = PaymentMode.VIGNETTES
+        amounts = {tariff * units // 2 for tariff in mode.tariffs for units in (1, 2, 3, 4, 17)}
+        for amount in amounts:
+            self.assertTrue(eligible(Decimal(amount), mode), amount)
+        for amount in (0, -645, 1300, 1400, 1500, 1600, 1290.5):
+            self.assertFalse(eligible(Decimal(str(amount)), mode), amount)
+        data = read_payments(self.source([
+            *(payment_row(str(amount), price=amount) for amount in sorted(amounts)),
+            payment_row("ny", price=1400),
+            payment_row("both", price=64500),
+            payment_row("conflict", price=700),
+            payment_row("conflict", price=695),
+            payment_row(None, price=1390),
+            payment_row("unpaid", price=1290, **{"Payment status": "Unpaid"}),
+            payment_row("dollars", price=1290, Currency="USD"),
+        ]))
+        ny, vignettes = data.report(DAY), data.report(DAY, mode)
+        self.assertEqual((ny.count, ny.total), (2, 65900))
+        self.assertEqual((vignettes.count, vignettes.total), (len(amounts) + 1, sum(amounts) + 64500))
+        self.assertCountEqual([issue.order_id for issue in ny.review], ["conflict", "conflict"])
+        self.assertCountEqual([issue.order_id for issue in vignettes.review], ["conflict", "conflict", ""])
+        with self.subTest("Excel"):
+            book = create_workbook(vignettes)
+            self.addCleanup(book.close)
+            self.assertIn("Виньетки", book.active["A1"].value)
+            self.assertIn("1290, 1390, 1490, 1890", book.active["A3"].value)
+
+    def test_vignettes_in_payment_date_export_without_order_metadata(self):
+        headers = ("Name", "Сумма заказа", "класс", "Класс_буква", "школа", "Дата оплаты")
+        data = read_payments(self.source([
+            (f"Участник {index}", amount, 3, "А", "Школа № 1", DAY)
+            for index, amount in enumerate((1290, 1935, 1400, 645))
+        ], headers))
+        self.assertEqual(data.report(DAY).total, 1400)
+        report = data.report(DAY, PaymentMode.VIGNETTES)
+        self.assertEqual(report.total, 3870)
+        singles = {p.amount for p in report.schools[0].classes[0].payments if p.is_single_tariff(report.mode)}
+        self.assertEqual(singles, {1290})
 
     def test_report_and_review(self):
         source = self.source([

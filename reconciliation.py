@@ -13,12 +13,14 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 from name_matching import NAME_RE, match_names, normalize_name
+from payment_mode import PaymentMode
 from payments import DailyReport, ImportErrorXlsx, Payment, clean
 
 
 NOTE_COLUMNS = tuple(f"примечание {i}" for i in range(1, 6))
 DEAL_COLUMNS = ("id", "название сделки", "теги сделки")
 PREFIX = re.compile(r"^(?:автосделка\s*:\s*)?нг\b\s*", re.I)
+AUTO_PREFIX = re.compile(r"^автосделка\s*:\s*")
 DEAL_BRANCH = re.compile(r"\s*[-–—]\s*(?:сп|до)\s*\d+$", re.I)
 DEBT = re.compile(r"^\s*долг\b[\s:.–—-]*", re.I)
 NUMBERED = re.compile(r"^\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-яё]))", re.I)
@@ -63,8 +65,13 @@ def payment_school_code(label: str, aliases: dict[str, str] | None = None) -> st
     return match[1] if match else ""
 
 
+def has_new_year_prefix(title: str) -> bool:
+    return bool(PREFIX.match(normalize(title)))
+
+
 def deal_key(title: str, school_code: str = "") -> tuple[str, str]:
-    tail = normalize(DEAL_BRANCH.sub("", PREFIX.sub("", title, count=1)))
+    tail = DEAL_BRANCH.sub("", normalize(title))
+    tail = AUTO_PREFIX.sub("", PREFIX.sub("", tail, count=1), count=1).strip()
     if school_code:
         grade, separator, rest = tail.rpartition(f" {school_code}")
         return (school_code, class_key(grade)) if separator and not rest else ("", "")
@@ -378,7 +385,8 @@ def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> Reconciliat
     return ReconciliationRow(payment, deal, match.person, status, detail, name_choices=match.suggestions)
 
 
-def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None = None) -> ClassReconciliation:
+def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None = None,
+                         *, mode: PaymentMode = PaymentMode.NEW_YEAR) -> ClassReconciliation:
     if deal is None:
         deal = next((row.deal for row in rows if row.deal), None)
     if deal is None:
@@ -392,7 +400,7 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
         if row.status not in CONFIRMED_MATCHES:
             detail = f" ({row.detail})" if row.detail else ""
             exceptions.append(f"{row.payment.name} — {row.status}{detail}")
-        elif not row.payment.is_single_tariff:
+        elif not row.payment.is_single_tariff(mode):
             exceptions.append(f"{row.payment.name} — сумма или состав заказа требуют проверки")
         elif row.matched_name:
             safe_matches[normalize(row.matched_name)].append(row)

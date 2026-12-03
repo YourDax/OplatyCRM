@@ -9,8 +9,9 @@ from urllib.parse import urlencode, urlsplit
 from playwright.sync_api import Error as BrowserError, expect, sync_playwright
 
 from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_blocks
+from payment_mode import PaymentMode
 from reconciliation import (
-    DEBT, PREFIX, CrmFile, Deal, DealIssue, class_key, deal_key,
+    DEBT, CrmFile, Deal, DealIssue, class_key, deal_key, has_new_year_prefix,
     normalize, payment_school_code, pick_lists, roster_key,
 )
 
@@ -31,6 +32,10 @@ FEED_MESSAGES = (
 
 
 class CrmError(RuntimeError):
+    pass
+
+
+class CrmModeMismatch(CrmError):
     pass
 
 
@@ -136,12 +141,6 @@ def card_id(value: str, origin: str = AMO_URL) -> str:
     return ""
 
 
-def is_new_year(lead):
-    return bool(PREFIX.match(lead.get("name", "").strip())) and any(
-        normalize(tag.get("name")) == "нг" for tag in (lead.get("_embedded", {}).get("tags") or ())
-    )
-
-
 class BrowserCrm:
     """Keep Playwright and its persistent profile on one worker thread."""
 
@@ -215,6 +214,9 @@ class BrowserCrm:
     def ensure_no_draft(self):
         if not self.draft_pending:
             return
+        if self.page is None or self.page.is_closed():
+            self.draft_pending = False
+            return
         editor = self.page.locator("[data-oplati-draft]:visible")
         if editor.count() and editor.evaluate("(element) => (element.value ?? element.innerText).trim()"):
             self.focus_tab(self.page)
@@ -281,10 +283,26 @@ class BrowserCrm:
         self.ensure_pipeline()
         self.navigate(f"/leads/list/pipeline/{self.pipeline_id}")
 
-    def allowed(self, lead):
-        return bool(lead and str(lead.get("pipeline_id")) == self.pipeline_id and is_new_year(lead))
+    def allowed(self, lead, mode=PaymentMode.NEW_YEAR):
+        if not lead or str(lead.get("pipeline_id")) != self.pipeline_id:
+            return False
+        title = lead.get("name")
+        if not isinstance(title, str) or not normalize(title):
+            return False
+        prefix = has_new_year_prefix(title)
+        if mode is PaymentMode.VIGNETTES:
+            return not prefix
+        tags = (lead.get("_embedded") or {}).get("tags") or ()
+        return prefix and any(normalize(tag.get("name")) == "нг" for tag in tags)
 
-    def read_card(self, id_, *, opened=False):
+    def matching_lead(self, id_, mode):
+        lead = self.request(f"/api/v4/leads/{id_}")
+        if self.allowed(lead, mode) and str(lead.get("id")) == id_:
+            return lead
+        rule = ("без префикса «НГ»" if mode is PaymentMode.VIGNETTES else "с префиксом и тегом «НГ»")
+        raise CrmModeMismatch(f"Для режима «{mode.label}» нужна сделка в Воронке (ФМ) {rule}.")
+
+    def read_card(self, id_, *, opened=False, mode=PaymentMode.NEW_YEAR):
         if not self.pipeline_id:
             self.open_pipeline()
             opened = False
@@ -292,9 +310,7 @@ class BrowserCrm:
             self.navigate(f"/leads/detail/{id_}")
         if card_id(self.page.url, self.origin) != id_:
             raise CrmError("amoCRM не открыла выбранную карточку.")
-        lead = self.request(f"/api/v4/leads/{id_}")
-        if not self.allowed(lead) or str(lead["id"]) != id_:
-            raise CrmError("Карточка должна быть в Воронке (ФМ) с префиксом и тегом «НГ».")
+        lead = self.matching_lead(id_, mode)
         notes = {}
         for data in self.pages(f"/api/v4/leads/{id_}/notes", "notes"):
             if str(data.get("entity_id")) != id_:
@@ -368,11 +384,13 @@ class BrowserCrm:
 
     def search(self, report, mappings, school_aliases=None, *, cached_deals=None, refresh=False):
         self.ensure_pipeline()
+        mode = report.mode
         cached_deals = cached_deals or {}
         headers = {}
         cards = {}
         read_cards = {}
         errors = {}
+        invalid_cards = set()
         manual_ids = set()
         cache_updates = {}
 
@@ -380,9 +398,11 @@ class BrowserCrm:
             if id_ not in read_cards and id_ not in errors:
                 self.check_stop()
                 try:
-                    read_cards[id_] = self.read_card(id_)
+                    read_cards[id_] = self.read_card(id_, mode=mode)
                 except CrmError as error:
                     errors[id_] = str(error)
+                    if isinstance(error, CrmModeMismatch):
+                        invalid_cards.add(id_)
             return read_cards.get(id_)
 
         for school in report.schools:
@@ -410,16 +430,17 @@ class BrowserCrm:
             query = urlencode({"skip_filter": "Y", "term": school_code})
             self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{query}")
             grades = set(pending)
-            found = self.find_school_leads(school_code, grades, school_code, headers)
+            found = self.find_school_leads(school_code, grades, school_code, headers, mode)
             # The CRM search can tokenize a short code at the separator.
             if grades - found.keys() and (number := re.fullmatch(r"[^\W\d_]+[_-](\d+)", school_code)):
-                for grade, ids in self.find_school_leads(school_code, grades, number[1], headers).items():
+                for grade, ids in self.find_school_leads(school_code, grades, number[1], headers, mode).items():
                     found.setdefault(grade, set()).update(ids)
             for grade, groups in pending.items():
                 ids = found.get(grade, set())
                 for id_ in sorted(ids):
                     card = read(id_)
-                    cards[id_] = card if card else Card(id_, headers[id_], (), errors[id_])
+                    if id_ not in invalid_cards:
+                        cards[id_] = card if card else Card(id_, headers[id_], (), errors[id_])
                 unique = read_cards.get(next(iter(ids))) if len(ids) == 1 else None
                 if unique and deal_key(unique.title, school_code) != (school_code, grade):
                     unique = None
@@ -431,10 +452,10 @@ class BrowserCrm:
                        for id_ in sorted((headers.keys() | manual_ids) & errors.keys()))
         return CrmSnapshot(tuple(cards[id_] for id_ in sorted(cards)), issues, tuple(cache_updates.items()))
 
-    def find_school_leads(self, school_code, grades, query, headers):
+    def find_school_leads(self, school_code, grades, query, headers, mode):
         found = {}
         for lead in self.pages("/api/v4/leads", "leads", query=query, **{"filter[pipeline_id]": self.pipeline_id}):
-            if not self.allowed(lead):
+            if not self.allowed(lead, mode):
                 continue
             code, grade = deal_key(lead["name"], school_code)
             if code == school_code and grade in grades:
@@ -465,10 +486,17 @@ class BrowserCrm:
         self.focus_tab(self.page)
         return self.page
 
-    def prepare_debt(self, original, text):
+    def open_matching_card(self, id_, mode):
+        if not re.fullmatch(r"[0-9]+", id_):
+            raise CrmError("Некорректный ID сделки.")
+        self.ensure_pipeline()
+        self.matching_lead(id_, mode)
+        return self.open_card(id_, wait_until="commit")
+
+    def prepare_debt(self, original, text, *, mode=PaymentMode.NEW_YEAR):
         tab = self.open_card(original.id)
         self.ensure_no_draft()
-        current = self.read_card(original.id, opened=True)
+        current = self.read_card(original.id, opened=True, mode=mode)
         if current != original:
             return DraftResult(current, "Карточка изменилась. Проверьте новый список перед заполнением.", False)
         if len(current.debts) > 1:

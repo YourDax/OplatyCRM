@@ -5,7 +5,6 @@ import os
 import sqlite3
 import sys
 import tkinter as tk
-import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -20,10 +19,11 @@ from playwright.sync_api import Error as BrowserError
 import updater
 from appearance import AppearanceDialog, Theme, load_appearance, save_appearance
 from class_progress import ClassProgress
-from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
+from crm_browser import BrowserCrm, CrmError, CrmSnapshot, card_id
 from crm_order import parse_pasted_people, parse_pasted_rosters
 from edit_dialogs import DealLinkDialog, ListDialog, PaymentDialog, SchoolAliasDialog
 from excel_report import save_report
+from payment_mode import PaymentMode, load_payment_mode, save_payment_mode
 from payments import DailyReport, ImportErrorXlsx, key as payment_key, read_payments
 from reconciliation import (
     CONFIRMED_MATCHES, RETAINED_ROWS, SCHOOL_NAMES_KEY, ClassReconciliation, Deal,
@@ -66,7 +66,6 @@ def add_tree(parent, *, horizontal=False, **options):
 class PaymentsApp:
     def __init__(self, root: tk.Tk, initial_file: Path | None = None):
         self.root = root
-        self.root.title(f"Оплаты по школам — {updater.VERSION}")
         self.root.geometry("1290x755")
         self.root.minsize(980, 590)
         self.source: Path | None = None
@@ -78,22 +77,22 @@ class PaymentsApp:
         self.school_search_pending = False
         self.payment_edits = {}
         self.list_edits = {}
+        self.mode_edits = {}
         self.base_report = None
         self.current_class = None
         self.current_key = None
-        local_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-        self.appearance_path = local_dir / "Oplati" / "appearance.json"
+        local_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Oplati"
+        self.mode_path = local_dir / "payment-mode.txt"
+        self.mode = load_payment_mode(self.mode_path)
+        self.appearance_path = local_dir / "appearance.json"
         self.theme = Theme(root, load_appearance(self.appearance_path))
         self.theme.paint(root, bg="canvas")
-        self.class_progress = ClassProgress(local_dir / "Oplati" / "class-progress.sqlite3")
         self.progress_keys = {}
         self.school_progress_nodes = set()
         self.marked_classes = set()
-        crm_dir = local_dir / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
-        self.mapping_path = crm_dir / "crm-mappings.json"
-        self.mappings = load_mappings(self.mapping_path)
-        self.deal_cache_path = crm_dir / "crm-deal-cache.json"
-        self.school_alias_path = crm_dir / "school-aliases.json"
+        self.crm_dir = local_dir / "amoCRM" / "fmaniaamo.amocrm.ru"
+        self.load_mode_data()
+        self.school_alias_path = self.crm_dir / "school-aliases.json"
         self.school_aliases, self.alias_school_names = load_school_aliases(self.school_alias_path)
         self.alias_school = None
         self.confirmed = {}
@@ -108,7 +107,7 @@ class PaymentsApp:
         self.import_warnings = ()
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
-        self.browser_crm = BrowserCrm(crm_dir / "browser-profile")
+        self.browser_crm = BrowserCrm(self.crm_dir / "browser-profile")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.day = tk.StringVar(value=self.yesterday().strftime("%d.%m.%Y"))
@@ -123,6 +122,7 @@ class PaymentsApp:
         self.stats = [tk.StringVar(value="—") for _ in range(4)]
         self.build()
         self.layout_appearance()
+        self.update_mode_controls()
         self.day.trace_add("write", self.date_changed)
         self.root.bind("<Control-o>", lambda _: self.choose_file())
         self.root.bind("<Control-s>", lambda _: self.export())
@@ -132,6 +132,62 @@ class PaymentsApp:
     @staticmethod
     def yesterday() -> date:
         return date.today() - timedelta(days=1)
+
+    def load_mode_data(self):
+        self.class_progress = ClassProgress(self.mode.data_path(self.mode_path.with_name("class-progress.sqlite3")))
+        self.mapping_path = self.mode.data_path(self.crm_dir / "crm-mappings.json")
+        self.deal_cache_path = self.mode.data_path(self.crm_dir / "crm-deal-cache.json")
+        self.mappings = load_mappings(self.mapping_path)
+
+    def update_mode_controls(self):
+        self.root.title(f"Оплаты по школам — {self.mode.label} — {updater.VERSION}")
+        self.mode_caption.configure(text=f"Режим: {self.mode.label}  ·  {self.mode.tariff_label}")
+        self.update_mode_availability()
+        for mode, button in self.mode_buttons.items():
+            button.configure(style="ModeActive.Accent.TButton" if mode is self.mode else "Mode.Header.TButton")
+
+    def update_mode_availability(self):
+        locked = self.crm_busy or self.choose_button.instate(["disabled"])
+        for button in self.mode_buttons.values():
+            button.state(["disabled"] if locked else ["!disabled"])
+
+    def switch_mode(self, mode):
+        if mode is self.mode or self.crm_busy or self.choose_button.instate(["disabled"]):
+            return
+
+        def apply_mode(_result=None):
+            self.choose_button.state(["!disabled"])
+            if not self.save_school_alias(restart=False):
+                self.crm_label.set("Режим не изменён.")
+                return
+            try:
+                save_payment_mode(self.mode_path, mode)
+            except OSError:
+                self.update_mode_availability()
+                self.crm_label.set("Режим не изменён.")
+                messagebox.showerror("Режим сверки", "Не удалось сохранить выбранный режим.", parent=self.root)
+                return
+            self.mode_edits[self.mode] = (self.payment_edits, self.list_edits, self.confirmed)
+            self.mode = mode
+            self.payment_edits, self.list_edits, self.confirmed = self.mode_edits.pop(mode, ({}, {}, {}))
+            self.load_mode_data()
+            self.crm_report = None
+            self.crm = None
+            self.crm_snapshot = CrmSnapshot(())
+            self.update_mode_controls()
+            self.date_changed(keep_confirmed=True)
+            if self.crm_connected and self.report is None:
+                self.crm_label.set(f"Воронка (ФМ) · {mode.label} · выберите выгрузку и дату.")
+
+        def blocked():
+            self.choose_button.state(["!disabled"])
+
+        if self.crm_connected:
+            self.choose_button.state(["disabled"])
+            self.crm_job("Проверяем, закрыт ли черновик в amoCRM…", self.browser_crm.ensure_no_draft,
+                         apply_mode, on_error=blocked)
+        else:
+            apply_mode()
 
     def show_settings(self):
         AppearanceDialog(self.root, self.theme, self.apply_appearance)
@@ -157,6 +213,16 @@ class PaymentsApp:
         hero.pack(fill="x")
         self.hero_settings = ttk.Button(hero, text="Настройки", style="Header.TButton", command=self.show_settings)
         self.hero_settings.pack(side="right", padx=18, pady=8)
+        mode_controls = self.frame(hero, "header")
+        mode_controls.pack(side="right", padx=(8, 0), pady=4)
+        self.mode_caption = self.label(mode_controls, background="header", foreground="header_text",
+                                       font=("Segoe UI Semibold", 10))
+        self.mode_caption.pack(side="left", padx=(0, 10))
+        self.mode_buttons = {}
+        for mode in PaymentMode:
+            button = ttk.Button(mode_controls, text=mode.label, command=lambda mode=mode: self.switch_mode(mode))
+            button.pack(side="left", padx=(0, 4))
+            self.mode_buttons[mode] = button
         self.title_label = self.label(hero, text="Оплаты по школам", background="header", foreground="header_text")
         self.subtitle = self.label(hero, text="Ежедневная сверка и списки по классам",
                                    font=("Segoe UI", 11), background="header", foreground="header_muted")
@@ -543,7 +609,7 @@ class PaymentsApp:
     def set_yesterday(self):
         self.day.set(self.yesterday().strftime("%d.%m.%Y"))
 
-    def date_changed(self, *_):
+    def date_changed(self, *_, keep_confirmed=False):
         self.saved = None
         self.open_button.state(["disabled"])
         if self.data is None:
@@ -554,8 +620,8 @@ class PaymentsApp:
             self.render(None)
             self.status.set("Введите дату в формате ДД.ММ.ГГГГ.")
             return
-        self.base_report = self.data.report(day)
-        self.render(self.report_with_payment_edits())
+        self.base_report = self.data.report(day, self.mode)
+        self.render(self.report_with_payment_edits(), keep_confirmed=keep_confirmed)
         try:
             self.class_progress.remember_report(self.source, day)
         except (OSError, sqlite3.Error):
@@ -579,7 +645,7 @@ class PaymentsApp:
             messagebox.showinfo("История", "История появится после загрузки выгрузки оплат.", parent=self.root)
             return
         dialog = self.window(self.root)
-        dialog.title("История отчётов")
+        dialog.title(f"История отчётов — {self.mode.label}")
         dialog.geometry("900x380")
         dialog.transient(self.root)
         dialog.grab_set()
@@ -623,6 +689,7 @@ class PaymentsApp:
         self.confirmed.clear()
         self.payment_edits.clear()
         self.list_edits.clear()
+        self.mode_edits.clear()
         self.base_report = None
         self.data = None
         if day is not None:
@@ -631,6 +698,7 @@ class PaymentsApp:
         self.open_button.state(["disabled"])
         self.render(None)
         self.choose_button.state(["disabled"])
+        self.update_mode_availability()
         self.file_label.set(path.name)
         self.status.set("Читаем выгрузку Excel…")
         future = self.pool.submit(read_payments, self.source)
@@ -641,6 +709,7 @@ class PaymentsApp:
             self.root.after(70, lambda: self.finish_load(future))
             return
         self.choose_button.state(["!disabled"])
+        self.update_mode_availability()
         try:
             self.data = future.result()
         except ImportErrorXlsx as error:
@@ -675,6 +744,7 @@ class PaymentsApp:
     def crm_job(self, status, work, on_success, *, on_error=None, quiet=False):
         self.crm_busy = True
         self.crm_button.state(["disabled"])
+        self.update_mode_availability()
         self.crm_label.set(status)
         self.update_comparison_button()
         self.update_write_button()
@@ -703,6 +773,7 @@ class PaymentsApp:
                     messagebox.showerror("amoCRM", message, parent=self.root)
             else:
                 on_success(result)
+            self.update_mode_availability()
             self.update_comparison_button()
             self.update_write_button()
             self.update_edit_buttons()
@@ -711,11 +782,13 @@ class PaymentsApp:
 
         self.root.after(70, finish)
 
-    def search_crm(self, *, reopen=False):
+    def search_crm(self, *, reopen=False, keep_confirmed=False):
         if self.crm_busy:
             return
         self.school_search_pending = False
         report = self.report
+        mode = self.mode
+        cache_path = self.deal_cache_path
         mappings = self.mappings.copy()
         aliases = self.school_aliases.copy()
 
@@ -723,19 +796,19 @@ class PaymentsApp:
             if reopen:
                 self.browser_crm.open()
             if report and report.count:
-                cached_deals = load_mappings(self.deal_cache_path)
+                cached_deals = load_mappings(cache_path)
                 return self.browser_crm.search(report, mappings, aliases, cached_deals=cached_deals, refresh=reopen)
             self.browser_crm.open_pipeline()
             return CrmSnapshot(())
 
         def loaded(snapshot):
-            if self.report is not report or self.school_aliases != aliases:
+            if self.mode is not mode or self.report is not report or self.school_aliases != aliases:
                 self.search_crm()
                 return
-            self.accept_snapshot(snapshot, report)
-            status = f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}"
+            self.accept_snapshot(snapshot, report, keep_confirmed=keep_confirmed)
+            status = f"Воронка (ФМ) · {mode.label} · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}"
             if snapshot.cache_updates:
-                cached_deals = load_mappings(self.deal_cache_path)
+                cached_deals = load_mappings(cache_path)
                 updated_deals = cached_deals.copy()
                 for key, id_ in snapshot.cache_updates:
                     if id_ is None:
@@ -744,16 +817,17 @@ class PaymentsApp:
                         updated_deals[key] = id_
                 if updated_deals != cached_deals:
                     try:
-                        save_mappings(self.deal_cache_path, updated_deals)
+                        save_mappings(cache_path, updated_deals)
                     except OSError:
                         status += " · не удалось сохранить найденные сделки"
             self.crm_label.set(status)
 
         def failed():
-            if (self.report is not report or self.school_aliases != aliases) and self.report and self.report.count:
+            stale = self.mode is not mode or self.report is not report or self.school_aliases != aliases
+            if stale and self.report and self.report.count:
                 self.root.after_idle(self.search_crm)
 
-        self.crm_job("Ищем сделки в Воронке (ФМ)…", search, loaded, on_error=failed, quiet=True)
+        self.crm_job(f"Ищем сделки в Воронке (ФМ) · {mode.label}…", search, loaded, on_error=failed, quiet=True)
 
     def accept_snapshot(self, snapshot, report, *, keep_confirmed=False):
         self.crm_snapshot = snapshot
@@ -796,7 +870,7 @@ class PaymentsApp:
         if comparison is None:
             return
         window = self.window(self.root)
-        window.title("Сверка с должниками")
+        window.title(f"Сверка с должниками — {self.mode.label}")
         window.geometry("1070x520")
         window.minsize(890, 360)
         window.configure(padx=14, pady=12)
@@ -838,8 +912,8 @@ class PaymentsApp:
             previous = tree.selection()
             comparison = self.comparison()
             items = comparison.rows
-            heading.configure(text=f"{self.report.day:%d.%m.%Y}   ·   Оплат: {len(items)}"
-                                   f"   ·   Сделок НГ: {comparison.deal_count}"
+            heading.configure(text=f"{self.mode.label}   ·   {self.report.day:%d.%m.%Y}   ·   Оплат: {len(items)}"
+                                   f"   ·   Сделок: {comparison.deal_count}"
                                    f"   ·   Проверить сделки: {len(comparison.issues)}")
             tree.delete(*tree.get_children())
             for index, item in enumerate(items):
@@ -937,7 +1011,7 @@ class PaymentsApp:
         frame = ttk.Frame(picker)
         frame.pack(fill="both", expand=True)
         deals = add_tree(frame, columns=("title", "id"), show="headings", selectmode="browse")
-        deals.heading("title", text="Новогодняя сделка", anchor="w")
+        deals.heading("title", text=f"Сделка · {self.mode.label}", anchor="w")
         deals.heading("id", text="ID", anchor="w")
         deals.column("id", width=105, stretch=False)
 
@@ -979,8 +1053,10 @@ class PaymentsApp:
                 save_choice(deals.selection()[0])
 
         def open_selected():
-            if deals.selection():
-                webbrowser.open(f"{AMO_URL}/leads/detail/{deals.selection()[0]}")
+            if deals.selection() and not self.crm_busy:
+                id_, mode = deals.selection()[0], self.mode
+                self.crm_job("Открываем карточку…", lambda: self.browser_crm.open_matching_card(id_, mode),
+                             lambda _tab: self.crm_label.set("Карточка открыта в браузере."))
 
         def add_by_link():
             if self.crm_busy:
@@ -1001,7 +1077,8 @@ class PaymentsApp:
                     self.crm_label.set("Карточка прочитана из amoCRM.")
                     save_choice(card.id)
 
-            self.crm_job("Открываем выбранную карточку…", lambda: self.browser_crm.read_card(id_), loaded)
+            self.crm_job("Открываем выбранную карточку…",
+                         lambda: self.browser_crm.read_card(id_, mode=report.mode), loaded)
 
         ttk.Button(controls, text="Запомнить карточку", command=use_selected).pack(side="left")
         ttk.Button(controls, text="Открыть в браузере", command=open_selected).pack(side="left", padx=5)
@@ -1015,12 +1092,13 @@ class PaymentsApp:
         filter_deals()
         search.focus_set()
 
-    def render(self, report: DailyReport | None, *, sync=True):
+    def render(self, report: DailyReport | None, *, sync=True, keep_confirmed=False):
         self.report = report
         if self.crm_report is not report:
             self.crm = None
             self.crm_snapshot = CrmSnapshot(())
-            self.confirmed.clear()
+            if not keep_confirmed:
+                self.confirmed.clear()
         self.refresh_class_browser()
         self.update_comparison_button()
         if report is None:
@@ -1041,9 +1119,9 @@ class PaymentsApp:
         self.status.set(message)
         if sync and self.crm_connected and not self.crm_busy:
             if report.count:
-                self.search_crm()
+                self.search_crm(keep_confirmed=keep_confirmed)
             else:
-                self.crm_label.set("За выбранную дату нет оплат для сверки.")
+                self.crm_label.set(f"{self.mode.label} · за выбранную дату нет оплат для сверки.")
 
     def refresh_class_browser(self):
         def branch_states(parent="", path=()):
@@ -1376,7 +1454,7 @@ class PaymentsApp:
                 by_class.setdefault(key, []).append(row)
             for rows in by_class.values():
                 p = rows[0].payment
-                view = class_reconciliation(tuple(rows))
+                view = class_reconciliation(tuple(rows), mode=self.mode)
                 warnings.extend((f"{p.school} · {p.grade} {p.letter}", warning) for warning in view.warnings)
         self.import_warnings = tuple(warnings)
         self.warning_label.set(f"Предупреждения: {len(warnings)}" if warnings else "Предупреждения")
@@ -1399,7 +1477,7 @@ class PaymentsApp:
             self.heading.set(deal.title.partition(":")[2].strip() or deal.title)
             self.subheading.set("По карточке нет привязанных оплат за выбранный день.")
             self.names.delete(*self.names.get_children())
-            self.render_rosters(class_reconciliation((), deal), unlinked=True)
+            self.render_rosters(class_reconciliation((), deal, mode=self.mode), unlinked=True)
             return
         if selected not in self.groups:
             self.heading.set("Карточки amoCRM")
@@ -1449,7 +1527,7 @@ class PaymentsApp:
                     Deal("", title, "", class_key(groups[0].label), "", ()), self.current_key,
                 )
                 rows = tuple(match_payment(payment, (deal,)) for payment in groups[0].payments)
-            view = class_reconciliation(rows, deal)
+            view = class_reconciliation(rows, deal, mode=self.mode)
             self.render_rosters(view)
             selected_rows = {row.payment.order_id: row for row in rows}
             for payment in groups[0].payments:
@@ -1457,7 +1535,7 @@ class PaymentsApp:
                 if row is None:
                     continue
                 credited = (view.can_copy and row.status in CONFIRMED_MATCHES and row.matched_name in view.credited
-                            and payment.is_single_tariff)
+                            and payment.is_single_tariff(self.mode))
                 self.names.set(payment.order_id, "comparison", "Зачтена" if credited else "Проверить")
                 if not credited:
                     self.names.item(payment.order_id, tags=("review",))
@@ -1561,7 +1639,8 @@ class PaymentsApp:
         if self.open_deal_button.instate(["disabled"]):
             return
         id_ = self.class_view.deal.deal_id
-        self.crm_job("Открываем карточку…", lambda: self.browser_crm.open_card(id_, wait_until="commit"),
+        mode = self.mode
+        self.crm_job("Открываем карточку…", lambda: self.browser_crm.open_matching_card(id_, mode),
                      lambda _tab: self.crm_label.set("Карточка открыта в браузере."))
 
     def write_debt(self):
@@ -1581,7 +1660,7 @@ class PaymentsApp:
             self.crm_label.set(result.message)
 
         self.crm_job("Открываем редактор примечания в amoCRM…",
-                     lambda: self.browser_crm.prepare_debt(original, text), prepared)
+                     lambda: self.browser_crm.prepare_debt(original, text, mode=report.mode), prepared)
 
     def payment_key(self):
         school, group = self.current_class
@@ -1650,7 +1729,8 @@ class PaymentsApp:
     def associate_list_edits(self):
         if self.report is None or self.crm is None or not self.list_edits:
             return
-        comparison = reconcile(self.report, self.crm, self.mappings, require_saved_mapping=True)
+        comparison = reconcile(self.report, self.crm, self.mappings, require_saved_mapping=True,
+                               school_aliases=self.school_aliases)
         for row in comparison.rows:
             if not row.deal:
                 continue
@@ -1818,7 +1898,7 @@ class PaymentsApp:
         filename = filedialog.asksaveasfilename(
             parent=self.root, title="Сохранить отчёт Excel", defaultextension=".xlsx",
             filetypes=[("Книга Excel", "*.xlsx")],
-            initialfile=f"Оплаты — {self.report.day:%Y-%m-%d}.xlsx",
+            initialfile=f"Оплаты — {self.report.mode.label} — {self.report.day:%Y-%m-%d}.xlsx",
         )
         if not filename:
             return

@@ -168,6 +168,11 @@ class Theme:
                   background=[("disabled", p.disabled), ("pressed", p.accent_hover), ("active", p.accent_hover)],
                   foreground=[("disabled", p.disabled_text), ("!disabled", p.on_accent)])
         style.configure("Header.TButton", padding=(10, 4))
+        style.configure("Mode.Header.TButton", padding=(9, 4), width=0)
+        style.configure("ModeActive.Accent.TButton", padding=(9, 4), width=0)
+        style.map("ModeActive.Accent.TButton",
+                  background=[("disabled", p.accent), ("pressed", p.accent_hover), ("active", p.accent_hover)],
+                  foreground=[("disabled", p.on_accent), ("!disabled", p.on_accent)])
         style.configure("Warning.TButton", background=p.warning, foreground=p.warning_text,
                         bordercolor=p.warning, focuscolor=p.warning_text, anchor="w")
         style.map("Warning.TButton", background=[("active", p.warning)], foreground=[("active", p.warning_text)])

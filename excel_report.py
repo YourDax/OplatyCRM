@@ -131,9 +131,9 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
     summary.title = "Сводка"
     day = report.day.strftime("%d.%m.%Y")
     configure(summary, (58, 18, 19, 23), "A6", NAVY)
-    band(summary, 1, "Оплаты по школам", 4, size=18, height=39)
+    band(summary, 1, f"Оплаты по школам · {report.mode.label}", 4, size=18, height=39)
     band(summary, 2, day, 4, fill=STRIPE, color=MUTED, size=12)
-    band(summary, 3, "Тарифы 1300, 1400, 1500, 1600 ₽ · половины и целые кратные",
+    band(summary, 3, f"Тарифы {report.mode.tariff_label} · {report.mode.amount_rule}",
          4, fill=WHITE, color=MUTED, size=10, height=23)
     headers(summary, 5, ("Школа", "Классов и групп", "Оплат", "Сумма, ₽"))
     used_names = {"сводка", "проверить", "сверка с должниками", "проверить сделки", "history"}
@@ -173,20 +173,20 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
         link(write_cell(summary, row + 2, 1, f"Строк для проверки: {len(report.review)}", fill=AMBER),
              "'Проверить'!A1", "Открыть строки для проверки")
     if comparison is not None:
-        write_reconciliation(workbook, comparison, day)
+        write_reconciliation(workbook, comparison, day, report.mode)
         link(write_cell(summary, row + 4, 1, "Открыть сверку с должниками", fill=PALE, bold=True),
              "'Сверка с должниками'!A1", "Открыть сверку с должниками")
     return workbook
 
 
-def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str) -> None:
+def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str, mode) -> None:
     sheet = workbook.create_sheet("Сверка с должниками")
     widths = (38, 17, 29, 17, 13, 16, 20, 29, 33, 48)
     configure(sheet, widths[:4], "C6", TEAL)
     for column, width in enumerate(widths[4:], 5):
         sheet.column_dimensions[get_column_letter(column)].width = width
-    band(sheet, 1, f"Сверка с должниками · {day}", 10, size=17, height=35)
-    band(sheet, 2, f"Сделок НГ в выгрузке: {comparison.deal_count} · Оплат: {len(comparison.rows)}",
+    band(sheet, 1, f"Сверка с должниками · {mode.label} · {day}", 10, size=17, height=35)
+    band(sheet, 2, f"Сделок: {comparison.deal_count} · Оплат: {len(comparison.rows)}",
          10, fill=STRIPE, color=MUTED, size=11)
     link(write_cell(sheet, 3, 1, "← К сводке"), "'Сводка'!A1", "Открыть сводку")
     headers(sheet, 5, ("Школа", "Класс", "Имя в оплате", "Оплачено, ₽", "Позиций",
