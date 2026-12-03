@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-VERSION = "1.15.0"
+VERSION = Path(__file__).with_name("VERSION").read_text(encoding="utf-8-sig").strip()
 APP_EXE = "Oplati.exe"
 RELEASE_API = "https://api.github.com/repos/YourDax/OplatyCRM/releases/latest"
 RELEASE_DOWNLOAD = "https://github.com/YourDax/OplatyCRM/releases/download"

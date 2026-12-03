@@ -15,7 +15,7 @@ try {
     }
 
     $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati",
-                 "--collect-data", "playwright", "--workpath", ".build\work-crm",
+                 "--collect-data", "playwright", "--add-data", "VERSION:.", "--workpath", ".build\work-crm",
                  "--specpath", ".build", "--distpath", $OutputDirectory, "app.py")
     & $Python -S -m PyInstaller @options
     if ($LASTEXITCODE -ne 0) { throw "Windows build failed." }
