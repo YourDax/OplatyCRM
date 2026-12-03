@@ -17,7 +17,7 @@ from uuid import uuid4
 from playwright.sync_api import Error as BrowserError
 
 import updater
-from appearance import AppearanceDialog, Theme, load_appearance, save_appearance
+from appearance import HOLIDAY_EMOJI, AppearanceDialog, Theme, load_appearance, save_appearance
 from class_progress import ClassProgress
 from crm_browser import BrowserCrm, CrmError, CrmSnapshot, card_id
 from crm_order import parse_pasted_people, parse_pasted_rosters
@@ -226,6 +226,11 @@ class PaymentsApp:
         self.title_label = self.label(hero, text="Оплаты по школам", background="header", foreground="header_text")
         self.subtitle = self.label(hero, text="Ежедневная сверка и списки по классам",
                                    font=("Segoe UI", 11), background="header", foreground="header_muted")
+
+        self.holiday_trim = self.frame(self.root, "header")
+        for column, color in enumerate(("accent", "header_muted", "accent")):
+            self.holiday_trim.columnconfigure(column, weight=1, uniform="trim")
+            self.frame(self.holiday_trim, color, height=3).grid(row=0, column=column, sticky="ew")
 
         body = self.body = self.frame(self.root, "canvas")
         body.pack(fill="both", expand=True)
@@ -447,7 +452,13 @@ class PaymentsApp:
         self.reflow_actions()
 
     def layout_appearance(self):
-        modern = self.theme.appearance.modern
+        appearance = self.theme.appearance
+        modern = appearance.modern
+        self.title_label.configure(text=appearance.window_heading)
+        if appearance.scheme in HOLIDAY_EMOJI:
+            self.holiday_trim.pack(fill="x", before=self.body)
+        else:
+            self.holiday_trim.pack_forget()
         self.title_label.pack_forget()
         self.subtitle.pack_forget()
         self.hero_settings.pack_configure(pady=8)

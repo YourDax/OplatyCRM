@@ -70,7 +70,33 @@ SCHEMES = {
         done="#DAEEDF", done_group="#C5E5D1", done_text="#30533D", warning="#FFF0D0",
         warning_text="#68430E", disabled="#F0E2EB", disabled_text="#70546A", scroll="#E3C5D7",
     )),
+    "fir": ("Ёлка", Palette(
+        canvas="#EDF0E6", surface="#FFFCF3", text="#263B32", muted="#52675B",
+        title="#173D30", header="#103D32", header_text="#FFF9E8", header_muted="#F7D589",
+        border="#B7C7B5", stripe="#F4F4E9", hover="#E5EDE1", accent="#A02E46",
+        accent_hover="#85233B", on_accent="#FFFFFF", selection="#D7EBD9", group="#E4EFE1",
+        done="#D7EFDD", done_group="#B8DFC4", done_text="#164D32", warning="#FDE9BE",
+        warning_text="#65400E", disabled="#E3E9DF", disabled_text="#52675B", scroll="#C5D6C5",
+    )),
+    "frost": ("Мороз", Palette(
+        canvas="#EAF3FA", surface="#F8FCFF", text="#243D57", muted="#4C657C",
+        title="#173650", header="#244B70", header_text="#F8FCFF", header_muted="#B5E4F6",
+        border="#B5CBDC", stripe="#EFF6FC", hover="#E0EEF9", accent="#365D9A",
+        accent_hover="#294B82", on_accent="#FFFFFF", selection="#D8E9FC", group="#E5F0FB",
+        done="#DAEFEA", done_group="#BDE3D9", done_text="#214D43", warning="#F9ECD2",
+        warning_text="#654519", disabled="#E2ECF4", disabled_text="#4C657C", scroll="#C2D9EC",
+    )),
+    "new_year_night": ("Новогодняя ночь", Palette(
+        canvas="#19182A", surface="#25233A", text="#F3EDF9", muted="#C4B9D7",
+        title="#FFF5ED", header="#211836", header_text="#FFF5ED", header_muted="#FFD998",
+        border="#5F5676", stripe="#302C47", hover="#413859", accent="#F3C46D",
+        accent_hover="#FFD990", on_accent="#312039", selection="#4B3F66", group="#39314E",
+        done="#244B42", done_group="#285D4F", done_text="#CAF4DF", warning="#523C31",
+        warning_text="#FFE2A9", disabled="#39334A", disabled_text="#C4B9D7", scroll="#61577C",
+    )),
 }
+
+HOLIDAY_EMOJI = {"fir": "🎄", "frost": "❄️", "new_year_night": "✨"}
 
 
 @dataclass(frozen=True)
@@ -85,6 +111,11 @@ class Appearance:
     @property
     def palette(self):
         return SCHEMES[self.scheme][1]
+
+    @property
+    def window_heading(self):
+        emoji = HOLIDAY_EMOJI.get(self.scheme)
+        return f"{emoji}  Оплаты по школам" if emoji else "Оплаты по школам"
 
 
 def load_appearance(path: Path) -> Appearance:
@@ -232,16 +263,14 @@ class AppearanceDialog(simpledialog.Dialog):
             button.pack(side="left", padx=(0, 14))
             if first is None:
                 first = button
-        ttk.Label(content, text="Цветовая схема").pack(anchor="w", pady=(12, 4))
-        choices = ttk.Frame(content)
-        choices.pack(fill="x")
-        for index, (value, (label, _)) in enumerate(SCHEMES.items()):
-            ttk.Radiobutton(choices, text=label, value=value, variable=self.scheme,
-                            command=self.preview).grid(row=index // 2, column=index % 2, sticky="w",
-                                                       padx=(0, 18), pady=2)
+        standard = [key for key in SCHEMES if key not in HOLIDAY_EMOJI]
+        self.add_schemes(content, "Цветовая схема", standard)
+        self.add_schemes(content, "Новогодние темы", HOLIDAY_EMOJI)
         ttk.Label(content, text="Предпросмотр").pack(anchor="w", pady=(12, 4))
         self.sample = tk.Frame(content, padx=10, pady=10, highlightthickness=1)
         self.sample.pack(fill="x")
+        self.sample_heading = tk.Label(self.sample, anchor="w", padx=8, pady=5, font=("Segoe UI Semibold", 10))
+        self.sample_heading.pack(fill="x", pady=(0, 8))
         self.sample_button = tk.Label(self.sample, text="Скопировать должников",
                                       font=("Segoe UI Semibold", 10))
         self.sample_button.pack(anchor="w")
@@ -253,10 +282,24 @@ class AppearanceDialog(simpledialog.Dialog):
         self.preview()
         return first
 
+    def add_schemes(self, content, title, keys):
+        ttk.Label(content, text=title).pack(anchor="w", pady=(12, 4))
+        choices = ttk.Frame(content)
+        choices.pack(fill="x")
+        for index, key in enumerate(keys):
+            label = SCHEMES[key][0]
+            if emoji := HOLIDAY_EMOJI.get(key):
+                label = f"{emoji}  {label}"
+            ttk.Radiobutton(choices, text=label, value=key, variable=self.scheme,
+                            command=self.preview).grid(row=index // 2, column=index % 2, sticky="w",
+                                                       padx=(0, 18), pady=2)
+
     def preview(self):
-        palette = SCHEMES[self.scheme.get()][1]
-        modern = self.design.get() == "modern"
+        appearance = Appearance(self.design.get(), self.scheme.get())
+        palette = appearance.palette
+        modern = appearance.modern
         self.sample.configure(bg=palette.surface, highlightbackground=palette.border)
+        self.sample_heading.configure(text=appearance.window_heading, bg=palette.header, fg=palette.header_text)
         self.sample_button.configure(bg=palette.accent if modern else palette.stripe,
                                      fg=palette.on_accent if modern else palette.text,
                                      padx=9 if modern else 12, pady=5 if modern else 8)

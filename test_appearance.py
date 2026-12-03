@@ -11,8 +11,9 @@ from unittest.mock import patch
 from openpyxl import load_workbook
 
 from app import PaymentsApp
-from appearance import Appearance, SCHEMES, load_appearance
+from appearance import HOLIDAY_EMOJI, Appearance, SCHEMES, load_appearance
 from crm_browser import Card, CrmSnapshot, Note
+from payment_mode import PaymentMode
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
 
 
@@ -45,12 +46,13 @@ class AppearanceTests(unittest.TestCase):
             with self.subTest(content=content):
                 path.write_bytes(content)
                 self.assertEqual(Appearance(), load_appearance(path))
-        app.apply_appearance(Appearance("classic", "sage"))
+        app.apply_appearance(Appearance("classic", "new_year_night"))
         app.root.update()
         app.close()
         reopened = self.open_app()
-        self.assertEqual(Appearance("classic", "sage"), reopened.theme.appearance)
+        self.assertEqual(Appearance("classic", "new_year_night"), reopened.theme.appearance)
         self.assertTrue(reopened.subtitle.winfo_ismapped())
+        self.assertTrue(reopened.holiday_trim.winfo_ismapped())
 
     def test_settings_preview_cancel_and_save_error_leave_the_main_window_unchanged(self):
         app = self.app
@@ -62,9 +64,10 @@ class AppearanceTests(unittest.TestCase):
             content = next(widget for widget in dialog.winfo_children() if isinstance(widget, tk.Frame))
             content, = content.winfo_children()
             radio = next(widget for frame in content.winfo_children() for widget in frame.winfo_children()
-                         if isinstance(widget, ttk.Radiobutton) and widget.cget("value") == "pickme")
+                         if isinstance(widget, ttk.Radiobutton) and widget.cget("value") == "fir")
             radio.invoke()
-            states.append((dialog.sample.cget("bg"), root.cget("bg"), app.appearance_path.exists()))
+            states.append((dialog.sample.cget("bg"), root.cget("bg"), app.appearance_path.exists(),
+                           dialog.sample_heading.cget("text")))
             if not cancel:
                 buttons = next(widget for widget in dialog.winfo_children() if isinstance(widget, ttk.Frame))
                 next(button for button in buttons.winfo_children() if button.cget("text") == "Применить").invoke()
@@ -77,7 +80,8 @@ class AppearanceTests(unittest.TestCase):
             root.after(100, lambda: choose(cancel=False))
             app.show_settings()
             error.assert_called_once()
-        expected = (SCHEMES["pickme"][1].surface, SCHEMES["teal"][1].canvas, False)
+        expected = (SCHEMES["fir"][1].surface, SCHEMES["teal"][1].canvas, False,
+                    Appearance("modern", "fir").window_heading)
         self.assertEqual([expected, expected, 1], states)
         self.assertEqual(Appearance(), app.theme.appearance)
 
@@ -143,3 +147,30 @@ class AppearanceTests(unittest.TestCase):
         values = tuple(value for sheet in workbook for row in sheet.values for value in row)
         self.assertIn("Иванов Иван", values)
         self.assertIn(2800, values)
+
+    def test_holiday_decoration_fits_both_designs_at_minimum_size(self):
+        app = self.app
+        root = app.root
+        app.switch_mode(PaymentMode.VIGNETTES)
+        initial_scale = root.tk.call("tk", "scaling")
+        self.addCleanup(root.tk.call, "tk", "scaling", initial_scale)
+        root.geometry("980x590")
+        for scale in (96 / 72, 120 / 72):
+            root.tk.call("tk", "scaling", scale)
+            for design in ("modern", "classic"):
+                for scheme, emoji in HOLIDAY_EMOJI.items():
+                    with self.subTest(scale=scale, design=design, scheme=scheme):
+                        app.apply_appearance(Appearance(design, scheme))
+                        root.update()
+                        self.assertTrue(app.title_label.cget("text").startswith(emoji))
+                        self.assertTrue(app.holiday_trim.winfo_ismapped())
+                        self.assertEqual(root.winfo_width(), app.holiday_trim.winfo_width())
+                        self.assertGreaterEqual(app.names.winfo_height(), 40)
+                        for widget in (app.title_label, app.mode_caption, *app.mode_buttons.values()):
+                            self.assertTrue(widget.winfo_ismapped())
+                            self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+        app.apply_appearance(Appearance())
+        root.update()
+        self.assertFalse(app.holiday_trim.winfo_ismapped())
+        self.assertEqual("Оплаты по школам", app.title_label.cget("text"))
+        self.assertIs(app.mode, PaymentMode.VIGNETTES)
