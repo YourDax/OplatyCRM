@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font, messagebox, ttk
 from uuid import uuid4
 
 from playwright.sync_api import Error as BrowserError
@@ -214,8 +214,9 @@ class PaymentsApp:
         self.hero_pattern = HolidayPattern(hero, header=True)
         self.hero_settings = ttk.Button(hero, text="Настройки", style="Header.TButton", command=self.show_settings)
         self.hero_settings.pack(side="right", padx=18, pady=8)
-        mode_controls = self.frame(hero, "header")
+        mode_controls = self.mode_controls = self.frame(hero, "header")
         mode_controls.pack(side="right", padx=(8, 0), pady=4)
+        mode_controls.bind("<Configure>", self.fit_hero_title)
         self.mode_caption = self.label(mode_controls, background="header", foreground="header_text",
                                        font=("Segoe UI Semibold", 10))
         self.mode_caption.pack(side="left", padx=(0, 10))
@@ -224,7 +225,10 @@ class PaymentsApp:
             button = ttk.Button(mode_controls, text=mode.label, command=lambda mode=mode: self.switch_mode(mode))
             button.pack(side="left", padx=(0, 4))
             self.mode_buttons[mode] = button
-        self.title_label = self.label(hero, text="Оплаты по школам", background="header", foreground="header_text")
+        self.hero_title_font = font.Font(root=hero, family="Segoe UI Semibold", size=18)
+        self.title_label = self.label(hero, text="Оплаты по школам", background="header", foreground="header_text",
+                                      font=self.hero_title_font)
+        hero.bind("<Configure>", self.fit_hero_title)
         self.subtitle = self.label(hero, text="Ежедневная сверка и списки по классам",
                                    font=("Segoe UI", 11), background="header", foreground="header_muted")
 
@@ -413,6 +417,24 @@ class PaymentsApp:
         self.root.bind("<Configure>", self.resize_window, add="+")
         self.update_edit_buttons()
 
+    def fit_hero_title(self, _event=None):
+        modern = self.theme.appearance.modern
+        size = 18 if modern or self.compact_classic else 24
+        # Reserve the horizontal space used by the controls and their pack padding.
+        padding = 44 + (36 if modern else 50)
+        available = self.hero.winfo_width() - self.hero_settings.winfo_reqwidth() - self.mode_controls.winfo_reqwidth()
+        available -= padding + 10
+        title_font = self.hero_title_font
+        text = self.title_label.cget("text")
+        current = title_font.cget("size")
+        if available > 0:
+            size = max(11, min(size, current * available // max(1, title_font.measure(text))))
+        if size != current:
+            title_font.configure(size=size)
+        while available > 0 and size > 11 and title_font.measure(text) > available:
+            size -= 1
+            title_font.configure(size=size)
+
     def wrap_class_heading(self, width):
         self.class_heading.configure(wraplength=max(1, width) if self.theme.appearance.modern else 0)
 
@@ -428,7 +450,6 @@ class PaymentsApp:
         self.compact_classic = compact
         self.theme.configure_density(compact)
         if not modern:
-            self.title_label.configure(font=("Segoe UI Semibold", 18 if compact else 24))
             self.title_label.pack_configure(pady=(4, 0) if compact else (13, 0))
             self.subtitle.configure(font=("Segoe UI", 9 if compact else 11))
             self.subtitle.pack_configure(pady=(0, 4) if compact else (0, 15))
@@ -452,6 +473,7 @@ class PaymentsApp:
         self.layout_debt_caption()
         self.layout_class_warnings()
         self.reflow_actions()
+        self.fit_hero_title()
 
     def layout_appearance(self):
         appearance = self.theme.appearance
@@ -469,7 +491,6 @@ class PaymentsApp:
         self.title_label.pack_forget()
         self.subtitle.pack_forget()
         self.hero_settings.pack_configure(pady=8)
-        self.title_label.configure(font=("Segoe UI Semibold", 18 if modern else 24))
         self.title_label.pack(anchor="w", padx=18 if modern else 25, pady=(6, 6) if modern else (13, 0))
         if not modern:
             self.subtitle.pack(anchor="w", padx=27, pady=(0, 15))
@@ -544,6 +565,7 @@ class PaymentsApp:
 
     def reflow_appearance(self):
         self.appearance_reflow = None
+        self.fit_hero_title()
         self.resize_school_panel()
         self.reflow_actions()
 
