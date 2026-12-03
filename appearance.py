@@ -174,10 +174,10 @@ class Theme:
         style.configure("TEntry", fieldbackground=p.surface, insertcolor=p.text)
         style.map("TEntry", fieldbackground=[("disabled", p.disabled)],
                   bordercolor=[("focus", p.accent)])
-        style.configure("Treeview", rowheight=27, borderwidth=0, background=p.surface,
+        style.configure("Treeview", borderwidth=0, background=p.surface,
                         fieldbackground=p.surface, foreground=p.text)
-        style.configure("Treeview.Heading", padding=(7, 5 if modern else 6),
-                        font=("Segoe UI Semibold", 10), background=p.stripe, bordercolor=p.stripe)
+        style.configure("Treeview.Heading", font=("Segoe UI Semibold", 10),
+                        background=p.stripe, bordercolor=p.stripe)
         style.map("Treeview.Heading", background=[("active", p.hover)])
         style.map("Treeview", background=[("selected", p.selection)],
                   foreground=[("selected", p.title)])
@@ -199,6 +199,8 @@ class Theme:
         compact = self.appearance.modern or compact_classic
         self.style.configure("TButton", padding=(8, 3) if compact else (12, 8), width=0 if compact else -11)
         self.style.configure("TEntry", padding=(6, 4) if compact else (7, 7))
+        self.style.configure("Treeview", rowheight=22 if compact_classic else 27)
+        self.style.configure("Treeview.Heading", padding=(7, 3 if compact else 6))
 
 
 class AppearanceDialog(simpledialog.Dialog):
