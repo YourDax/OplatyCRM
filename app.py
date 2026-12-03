@@ -17,7 +17,7 @@ from uuid import uuid4
 from playwright.sync_api import Error as BrowserError
 
 import updater
-from appearance import HOLIDAY_EMOJI, AppearanceDialog, Theme, load_appearance, save_appearance
+from appearance import HOLIDAY_EMOJI, AppearanceDialog, HolidayPattern, Theme, load_appearance, save_appearance
 from class_progress import ClassProgress
 from crm_browser import BrowserCrm, CrmError, CrmSnapshot, card_id
 from crm_order import parse_pasted_people, parse_pasted_rosters
@@ -211,6 +211,7 @@ class PaymentsApp:
     def build(self):
         hero = self.hero = self.frame(self.root, "header")
         hero.pack(fill="x")
+        self.hero_pattern = HolidayPattern(hero, header=True)
         self.hero_settings = ttk.Button(hero, text="Настройки", style="Header.TButton", command=self.show_settings)
         self.hero_settings.pack(side="right", padx=18, pady=8)
         mode_controls = self.frame(hero, "header")
@@ -292,6 +293,7 @@ class PaymentsApp:
         self.schools.bind("<<TreeviewSelect>>", self.show_selection)
         self.schools.bind("<Button-1>", self.click_class_progress)
         self.schools.bind("<space>", lambda _event: self.toggle_class_progress(self.schools.focus()))
+        self.empty_school_pattern = HolidayPattern(self.schools)
 
         heading = self.class_heading = self.label(right, textvariable=self.heading, foreground="title", justify="left",
                              font=("Segoe UI Semibold", 14))
@@ -456,9 +458,14 @@ class PaymentsApp:
         modern = appearance.modern
         self.title_label.configure(text=appearance.window_heading)
         if appearance.scheme in HOLIDAY_EMOJI:
+            self.hero_pattern.set_appearance(appearance)
+            self.hero_pattern.place(relwidth=1, relheight=1)
+            self.hero_pattern.tk.call("lower", self.hero_pattern._w)
             self.holiday_trim.pack(fill="x", before=self.body)
         else:
+            self.hero_pattern.place_forget()
             self.holiday_trim.pack_forget()
+        self.update_empty_school_pattern()
         self.title_label.pack_forget()
         self.subtitle.pack_forget()
         self.hero_settings.pack_configure(pady=8)
@@ -1204,6 +1211,15 @@ class PaymentsApp:
             self.show_selection()
         else:
             self.show_school_alias(None)
+        self.update_empty_school_pattern()
+
+    def update_empty_school_pattern(self):
+        appearance = self.theme.appearance
+        if appearance.scheme in HOLIDAY_EMOJI and not self.schools.get_children():
+            self.empty_school_pattern.set_appearance(appearance)
+            self.empty_school_pattern.place(relx=0.1, rely=0.30, relwidth=0.80, relheight=0.55)
+        else:
+            self.empty_school_pattern.place_forget()
 
     def selection_key(self, node):
         if node in self.groups:

@@ -66,6 +66,9 @@ class AppearanceTests(unittest.TestCase):
             radio = next(widget for frame in content.winfo_children() for widget in frame.winfo_children()
                          if isinstance(widget, ttk.Radiobutton) and widget.cget("value") == "fir")
             radio.invoke()
+            dialog.update_idletasks()
+            self.assertTrue(dialog.sample_pattern.winfo_ismapped())
+            self.assertTrue(dialog.sample_pattern.find_all())
             states.append((dialog.sample.cget("bg"), root.cget("bg"), app.appearance_path.exists(),
                            dialog.sample_heading.cget("text")))
             if not cancel:
@@ -152,25 +155,47 @@ class AppearanceTests(unittest.TestCase):
         app = self.app
         root = app.root
         app.switch_mode(PaymentMode.VIGNETTES)
+        school = "Школа 1002"
+        rows = (Payment(school, "1", "б", "Иванов Иван", 1290, 1, "1002"),)
+        report = DailyReport(date(2026, 12, 1), (SchoolPayments(school, (ClassPayments("1б", rows),)),),
+                             (), PaymentMode.VIGNETTES)
+        app.render(report, sync=False)
         initial_scale = root.tk.call("tk", "scaling")
         self.addCleanup(root.tk.call, "tk", "scaling", initial_scale)
         root.geometry("980x590")
         for scale in (96 / 72, 120 / 72):
             root.tk.call("tk", "scaling", scale)
             for design in ("modern", "classic"):
+                app.apply_appearance(Appearance(design))
+                root.update()
+                table_height = app.names.winfo_height()
                 for scheme, emoji in HOLIDAY_EMOJI.items():
                     with self.subTest(scale=scale, design=design, scheme=scheme):
                         app.apply_appearance(Appearance(design, scheme))
                         root.update()
                         self.assertTrue(app.title_label.cget("text").startswith(emoji))
                         self.assertTrue(app.holiday_trim.winfo_ismapped())
+                        self.assertTrue(app.hero_pattern.winfo_ismapped())
+                        self.assertTrue(app.hero_pattern.find_all())
+                        self.assertFalse(app.empty_school_pattern.winfo_ismapped())
+                        self.assertEqual(app.names.get_children(), ("1002",))
+                        self.assertEqual(app.hero.winfo_children()[0], app.hero_pattern)
                         self.assertEqual(root.winfo_width(), app.holiday_trim.winfo_width())
-                        self.assertGreaterEqual(app.names.winfo_height(), 40)
+                        self.assertGreaterEqual(app.names.winfo_height(),
+                                                table_height - app.holiday_trim.winfo_height() - 2)
                         for widget in (app.title_label, app.mode_caption, *app.mode_buttons.values()):
                             self.assertTrue(widget.winfo_ismapped())
                             self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+
+        app.render(None)
+        root.update()
+        self.assertTrue(app.empty_school_pattern.winfo_ismapped())
+        self.assertTrue(app.empty_school_pattern.find_all())
+
         app.apply_appearance(Appearance())
         root.update()
+        self.assertFalse(app.hero_pattern.winfo_ismapped())
+        self.assertFalse(app.empty_school_pattern.winfo_ismapped())
         self.assertFalse(app.holiday_trim.winfo_ismapped())
         self.assertEqual("Оплаты по школам", app.title_label.cget("text"))
         self.assertIs(app.mode, PaymentMode.VIGNETTES)

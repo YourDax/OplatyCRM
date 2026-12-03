@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from math import cos, sin, tau
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import tkinter as tk
@@ -97,6 +98,12 @@ SCHEMES = {
 }
 
 HOLIDAY_EMOJI = {"fir": "🎄", "frost": "❄️", "new_year_night": "✨"}
+HOLIDAY_PATTERNS = {
+    "fir": (("tree", "snow", "tree", "sparkle"), ("#308769", "#E8818B", "#F8C567")),
+    "frost": (("snow", "tree", "snow", "sparkle"), ("#478FC7", "#97C7E9", "#8B87CF")),
+    "new_year_night": (("sparkle", "snow", "tree", "sparkle"), ("#F3C46D", "#B6A1F0", "#EA9FC1")),
+}
+
 
 
 @dataclass(frozen=True)
@@ -144,6 +151,76 @@ def save_appearance(path: Path, appearance: Appearance):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+class HolidayPattern(tk.Canvas):
+    """Draw muted winter ornaments on a solid palette background."""
+
+    def __init__(self, parent, *, header=False, **options):
+        super().__init__(parent, highlightthickness=0, borderwidth=0, takefocus=False, **options)
+        self.header = header
+        self.appearance = Appearance()
+        self.bind("<Configure>", self.redraw)
+
+    def set_appearance(self, appearance):
+        if self.appearance != appearance:
+            self.appearance = appearance
+            self.redraw()
+
+    def redraw(self, _event=None):
+        self.delete("all")
+        appearance = self.appearance
+        backdrop = appearance.palette.header if self.header else appearance.palette.surface
+        self.configure(background=backdrop)
+        if appearance.scheme not in HOLIDAY_PATTERNS:
+            return
+
+        shapes, tones = HOLIDAY_PATTERNS[appearance.scheme]
+        width, height = self.winfo_width(), self.winfo_height()
+        spacing = 44 if self.header else 68
+        opacity = 0.43 if self.header else 0.23
+        colors = [self.blend(backdrop, tone, opacity) for tone in tones]
+        faint = self.blend(backdrop, tones[0], opacity * 0.55)
+        rows = (height * 0.5,) if self.header else range(32, height - 12, 57)
+        for row, y in enumerate(rows):
+            offset = spacing // 2 if row % 2 else spacing // 3
+            for column, x in enumerate(range(offset, width, spacing)):
+                index = row * 3 + column
+                size = (9, 14, 11, 12)[index % 4] if self.header else (14, 21, 17, 19)[index % 4]
+                position = y + (-4, 5, 0, -6)[index % 4]
+                self.draw_ornament(shapes[index % len(shapes)], x, position, size, colors[index % len(colors)])
+                self.create_oval(x + 20, position - 8, x + 23, position - 5, fill=faint, outline="")
+
+    @staticmethod
+    def blend(backdrop, shade, opacity):
+        channels = (
+            round(int(backdrop[index:index + 2], 16) * (1 - opacity) + int(shade[index:index + 2], 16) * opacity)
+            for index in (1, 3, 5)
+        )
+        return "#" + "".join(f"{value:02x}" for value in channels)
+
+    def draw_ornament(self, kind, x, y, size, color):
+        if kind == "tree":
+            points = (
+                (0, -1), (-0.46, -0.36), (-0.23, -0.36), (-0.62, 0.11), (-0.34, 0.11),
+                (-0.82, 0.76), (-0.12, 0.76), (-0.12, 1), (0.12, 1), (0.12, 0.76),
+                (0.82, 0.76), (0.34, 0.11), (0.62, 0.11), (0.23, -0.36), (0.46, -0.36),
+            )
+        elif kind == "sparkle":
+            points = ((0, -0.95), (0.19, -0.19), (0.72, 0), (0.19, 0.19),
+                      (0, 0.95), (-0.19, 0.19), (-0.72, 0), (-0.19, -0.19))
+        else:
+            for index in range(6):
+                angle = tau * index / 6
+                dx, dy = cos(angle), sin(angle)
+                tip_x, tip_y = x + size * dx, y + size * dy
+                self.create_line(x, y, tip_x, tip_y, fill=color, width=2)
+                for side in (-1, 1):
+                    self.create_line(tip_x, tip_y, x + size * (0.60 * dx - side * 0.25 * dy),
+                                     y + size * (0.60 * dy + side * 0.25 * dx), fill=color, width=2)
+            return
+        coords = [coordinate for dx, dy in points for coordinate in (x + dx * size, y + dy * size)]
+        self.create_polygon(coords, fill=color, outline="")
 
 
 class Theme:
@@ -271,6 +348,7 @@ class AppearanceDialog(simpledialog.Dialog):
         self.sample.pack(fill="x")
         self.sample_heading = tk.Label(self.sample, anchor="w", padx=8, pady=5, font=("Segoe UI Semibold", 10))
         self.sample_heading.pack(fill="x", pady=(0, 8))
+        self.sample_pattern = HolidayPattern(self.sample, header=True, width=100, height=30)
         self.sample_button = tk.Label(self.sample, text="Скопировать должников",
                                       font=("Segoe UI Semibold", 10))
         self.sample_button.pack(anchor="w")
@@ -300,6 +378,11 @@ class AppearanceDialog(simpledialog.Dialog):
         modern = appearance.modern
         self.sample.configure(bg=palette.surface, highlightbackground=palette.border)
         self.sample_heading.configure(text=appearance.window_heading, bg=palette.header, fg=palette.header_text)
+        if appearance.scheme in HOLIDAY_PATTERNS:
+            self.sample_pattern.set_appearance(appearance)
+            self.sample_pattern.pack(fill="x", before=self.sample_button, pady=(0, 8))
+        else:
+            self.sample_pattern.pack_forget()
         self.sample_button.configure(bg=palette.accent if modern else palette.stripe,
                                      fg=palette.on_accent if modern else palette.text,
                                      padx=9 if modern else 12, pady=5 if modern else 8)
