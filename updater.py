@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -16,6 +17,7 @@ APP_EXE = "Oplati.exe"
 RELEASE_API = "https://api.github.com/repos/YourDax/OplatyCRM/releases/latest"
 RELEASE_DOWNLOAD = "https://github.com/YourDax/OplatyCRM/releases/download"
 LAUNCH_ENV = "OPLATI_UPDATE_LAUNCH"
+REPLACE_ENV = "OPLATI_UPDATE_REPLACE"
 MAX_DOWNLOAD = 250 * 1024 * 1024
 START_LIMIT = 40
 
@@ -92,12 +94,58 @@ def stage_release(root, current, progress):
     return build
 
 
-def start_build(build, args):
+def file_identity(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def replace_launcher(source, request, wait_seconds=15):
+    """Replace the old EXE once Windows releases it. Runs once in the new instance."""
+    import msvcrt
+
+    pending = None
+    try:
+        filename, expected = json.loads(request)
+        target = Path(filename)
+        if not target.is_absolute() or target == source or file_identity(target) != expected:
+            return
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".oplati-", suffix=".tmp",
+                                         delete=False) as output:
+            pending = Path(output.name)
+            with source.open("rb") as original:
+                shutil.copyfileobj(original, output)
+
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                # Serialize concurrent replacements and recheck the original under the lock.
+                with (source.parent.parent / "startup.lock").open("a+b") as lock:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    if file_identity(target) == expected:
+                        pending.replace(target)
+                return
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.2)
+    except (OSError, ValueError, TypeError):
+        pass
+    finally:
+        if pending is not None:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def start_build(build, args, replacement=None):
     # The new process stays hidden until its window is ready and the launcher accepts it.
     launch = Path(tempfile.mkdtemp(prefix="launch-", dir=build.parent))
     accepted = False
     try:
         environment = {**os.environ, LAUNCH_ENV: str(launch), "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+        if replacement:
+            environment[REPLACE_ENV] = replacement
         process = subprocess.Popen([str(build / APP_EXE), *args], env=environment)
         deadline = time.monotonic() + START_LIMIT
         while process.poll() is None and time.monotonic() < deadline:
@@ -134,7 +182,7 @@ def confirm_start(launch):
     return False
 
 
-def select_version(root, args, progress):
+def select_version(root, args, progress, launcher=None):
     """Return whether a newer process took over. Only one launcher stages files at a time."""
     import msvcrt
 
@@ -163,9 +211,15 @@ def select_version(root, args, progress):
         except (OSError, ValueError):
             candidate = None
 
+        replacement = None
+        if launcher is not None and not launcher.is_relative_to(root):
+            try:
+                replacement = json.dumps([str(launcher), file_identity(launcher)])
+            except OSError:
+                pass
         for build in ([candidate] if candidate else []) + cached:
             progress(f"Запускаю версию {build.name}…")
-            if start_build(build, args):
+            if start_build(build, args, replacement):
                 try:
                     (build / "verified-start").touch()
                     # Keep this release and the previous working one for offline fallback.

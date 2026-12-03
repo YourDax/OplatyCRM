@@ -70,9 +70,26 @@ class UpdateTests(unittest.TestCase):
                 self.assertTrue(updater.select_version(root, args, lambda _: None))
                 self.assertTrue(updater.select_version(root, args, lambda _: None))
                 self.assertEqual([call.args for call in start.call_args_list],
-                                 [(candidate, args), (known, args), (known, args)])
+                                 [(candidate, args, None), (known, args, None), (known, args, None)])
             self.assertTrue((candidate / "failed").is_file())
             self.assertFalse((candidate / updater.APP_EXE).exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows startup lock")
+    def test_replaces_portable_file_only_if_the_launched_copy_is_still_there(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / updater.APP_EXE
+            build = root / "updates" / VERSION
+            build.mkdir(parents=True)
+            source = build / updater.APP_EXE
+            source.write_bytes(PAYLOAD)
+            target.write_bytes(b"old")
+            request = json.dumps([str(target), updater.file_identity(target)])
+            updater.replace_launcher(source, request)
+            self.assertEqual(target.read_bytes(), PAYLOAD)
+            source.write_bytes(b"stale copy")
+            updater.replace_launcher(source, request)
+            self.assertEqual(target.read_bytes(), PAYLOAD)
 
 
 if __name__ == "__main__":

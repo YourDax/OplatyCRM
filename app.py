@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from threading import Thread
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from uuid import uuid4
 
@@ -1632,7 +1633,8 @@ def start_with_updates(root, initial_file):
     updates = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Oplati" / "updates"
     messages = SimpleQueue()
     pool = ThreadPoolExecutor(max_workers=1)
-    result = pool.submit(updater.select_version, updates, sys.argv[1:], messages.put)
+    result = pool.submit(updater.select_version, updates, sys.argv[1:], messages.put,
+                         Path(sys.executable))
     pool.shutdown(wait=False)
 
     def finish_check():
@@ -1661,6 +1663,7 @@ def start_with_updates(root, initial_file):
 def main():
     frozen_windows = sys.platform == "win32" and getattr(sys, "frozen", False)
     launch = os.environ.pop(updater.LAUNCH_ENV, None) if frozen_windows else None
+    replacement = os.environ.pop(updater.REPLACE_ENV, None) if frozen_windows else None
     if launch and not Path(launch).is_dir():
         return
     if sys.platform == "win32":
@@ -1673,6 +1676,8 @@ def main():
         if not updater.confirm_start(Path(launch)):
             app.close()
             return
+        if replacement:
+            Thread(target=updater.replace_launcher, args=(Path(sys.executable), replacement)).start()
         root.deiconify()
     elif frozen_windows:
         start_with_updates(root, file_to_open)
