@@ -18,6 +18,30 @@ from payments import ClassPayments, DailyReport, Payment, SchoolPayments, read_p
 
 
 class PaymentsAppTest(unittest.TestCase):
+    def test_highlights_non_tariff_amounts_in_school_and_class_without_crm(self):
+        directory = self.enterContext(TemporaryDirectory())
+        with patch.dict(os.environ, {"LOCALAPPDATA": directory}):
+            app = PaymentsApp(tk.Tk())
+            self.addCleanup(app.close)
+            for mode, amounts in (
+                (PaymentMode.NEW_YEAR, (1300, 1400, 1500, 1600, 650, 3200, 1290)),
+                (PaymentMode.VIGNETTES, (1290, 1390, 1490, 1890, 645, 2580, 1935, 1300)),
+            ):
+                with self.subTest(mode=mode):
+                    app.switch_mode(mode)
+                    payments = tuple(Payment("Школа 1001", "1", "б", "Иванов Иван", amount, None, str(amount))
+                                     for amount in amounts)
+                    school = SchoolPayments("Школа 1001", (ClassPayments("1б", payments),))
+                    app.render(DailyReport(date(2026, 12, 1), (school,), (), mode), sync=False)
+                    school_node, = app.schools.get_children()
+                    class_node, = app.schools.get_children(school_node)
+                    for node in (school_node, class_node):
+                        app.schools.selection_set(node)
+                        app.show_selection()
+                        highlighted = {amount for amount in amounts if "review" in app.names.item(str(amount), "tags")}
+                        self.assertEqual(highlighted, set(amounts[4:]))
+            app.root.update_idletasks()
+
     def test_editing_debtors_keeps_the_selected_class_and_school_expansion(self):
         directory = self.enterContext(TemporaryDirectory())
         with patch.dict(os.environ, {"LOCALAPPDATA": directory}):

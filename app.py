@@ -930,10 +930,11 @@ class PaymentsApp:
             for index, item in enumerate(items):
                 payment = item.payment
                 label = " ".join(part for part in (payment.school, "·", payment.grade, payment.letter) if part)
+                needs_review = payment.amount not in self.mode.tariffs or item.status not in CONFIRMED_MATCHES
                 tree.insert("", "end", iid=str(index), values=(
                     label, payment.name, money(payment.amount), item.deal.source if item.deal else "",
                     item.deal.deal_id if item.deal else "", item.status,
-                ), tags=() if item.status in CONFIRMED_MATCHES else ("review",))
+                ), tags=("review",) if needs_review else ())
             if previous and tree.exists(previous[0]):
                 tree.selection_set(previous[0])
                 tree.see(previous[0])
@@ -1511,8 +1512,11 @@ class PaymentsApp:
                 self.names.insert("", "end", values=(group.label, money(group.total), "", ""), tags=("class",))
             for index, payment in enumerate(group.payments):
                 quantity = payment.quantity if payment.quantity is not None else ""
+                tags = ("stripe",) if index % 2 == 0 else ()
+                if payment.amount not in self.mode.tariffs:
+                    tags = ("review",)
                 self.names.insert("", "end", iid=payment.order_id, values=(payment.name, money(payment.amount), quantity),
-                                  tags=("stripe",) if index % 2 == 0 else ())
+                                  tags=tags)
         if is_school:
             self.render_rosters(None)
         else:

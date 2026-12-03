@@ -7,7 +7,7 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
-from excel_report import create_workbook, save_report
+from excel_report import AMBER, create_workbook, save_report
 from payment_mode import PaymentMode
 from payments import ImportErrorXlsx, eligible, read_payments
 
@@ -78,10 +78,15 @@ class PaymentTests(unittest.TestCase):
         self.assertCountEqual([issue.order_id for issue in ny.review], ["conflict", "conflict"])
         self.assertCountEqual([issue.order_id for issue in vignettes.review], ["conflict", "conflict", ""])
         with self.subTest("Excel"):
-            book = create_workbook(vignettes)
-            self.addCleanup(book.close)
-            self.assertIn("Виньетки", book.active["A1"].value)
-            self.assertIn("1290, 1390, 1490, 1890", book.active["A3"].value)
+            for report in (ny, vignettes):
+                book = create_workbook(report)
+                self.addCleanup(book.close)
+                self.assertIn(report.mode.label, book.active["A1"].value)
+                self.assertIn(report.mode.tariff_label, book.active["A3"].value)
+                cells = [cell for cell in book.worksheets[1]["B"] if isinstance(cell.value, int)]
+                self.assertEqual(len(cells), report.count)
+                for cell in cells:
+                    self.assertEqual(cell.fill.fgColor.rgb == f"00{AMBER}", cell.value not in report.mode.tariffs)
 
     def test_vignettes_in_payment_date_export_without_order_metadata(self):
         headers = ("Name", "Сумма заказа", "класс", "Класс_буква", "школа", "Дата оплаты")

@@ -12,6 +12,7 @@ from openpyxl.utils import get_column_letter, quote_sheetname
 from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.worksheet.worksheet import Worksheet
 
+from payment_mode import PaymentMode
 from payments import DailyReport, SchoolPayments
 from reconciliation import CONFIRMED_MATCHES, Reconciliation
 
@@ -88,7 +89,7 @@ def school_title(name: str, used_names: set[str]) -> str:
     return title
 
 
-def write_school(sheet: Worksheet, school: SchoolPayments, day: str) -> None:
+def write_school(sheet: Worksheet, school: SchoolPayments, day: str, mode: PaymentMode) -> None:
     configure(sheet, (43, 19, 26), "A5", TEAL)
     band(sheet, 1, school.name, 3, size=17, height=38)
     band(sheet, 2, f"Оплаты за {day}", 3, fill=STRIPE, color=MUTED, size=11)
@@ -104,6 +105,8 @@ def write_school(sheet: Worksheet, school: SchoolPayments, day: str) -> None:
         first = row
         for payment in group.payments:
             fill = STRIPE if (row - first) % 2 == 0 else WHITE
+            if payment.amount not in mode.tariffs:
+                fill = AMBER
             name_cell = write_cell(sheet, row, 1, payment.surname, fill=fill)
             name_cell.comment = Comment(payment.name, "Имя в выгрузке")
             write_cell(sheet, row, 2, payment.amount, fill=fill).number_format = RUBLES
@@ -141,7 +144,7 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
     for school in report.schools:
         title = school_title(school.name, used_names)
         target = quote_sheetname(title)
-        write_school(workbook.create_sheet(title), school, day)
+        write_school(workbook.create_sheet(title), school, day, report.mode)
         fill = STRIPE if row % 2 == 0 else WHITE
         link(write_cell(summary, row, 1, school.name, fill=fill), f"{target}!A1", "Открыть списки")
         write_cell(summary, row, 2, len(school.classes), fill=fill)
@@ -179,7 +182,7 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
     return workbook
 
 
-def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str, mode) -> None:
+def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str, mode: PaymentMode) -> None:
     sheet = workbook.create_sheet("Сверка с должниками")
     widths = (38, 17, 29, 17, 13, 16, 20, 29, 33, 48)
     configure(sheet, widths[:4], "C6", TEAL)
@@ -203,6 +206,8 @@ def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: st
             fill = STRIPE if row % 2 == 0 else WHITE
             if column == 9:
                 fill = PALE if item.status in CONFIRMED_MATCHES else AMBER
+            elif column == 4 and payment.amount not in mode.tariffs:
+                fill = AMBER
             cell = write_cell(sheet, row, column, value, fill=fill)
             if column == 4:
                 cell.number_format = RUBLES
