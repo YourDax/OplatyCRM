@@ -1,0 +1,53 @@
+name: Build and release Oplati
+
+on:
+  push:
+    branches:
+      - main
+      - fix/roster-first-row-school-tree
+    paths:
+      - VERSION
+      - .github/workflows/release.yml
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest -v
+      - run: .\build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Oplati-Windows
+          path: dist/Oplati.exe
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Oplati-Windows
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $version" }
+          gh release create "v$version" dist/Oplati.exe --target $env:GITHUB_SHA --title "Oplati v$version" --generate-notes --latest
+          if ($LASTEXITCODE -ne 0) { throw "Release publication failed." }
