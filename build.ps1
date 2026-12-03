@@ -14,8 +14,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
     }
 
+    $versionFile = Join-Path $PSScriptRoot "VERSION"
     $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati",
-                 "--collect-data", "playwright", "--add-data", "VERSION:.", "--workpath", ".build\work-crm",
+                 "--collect-data", "playwright", "--add-data", "${versionFile}:.", "--workpath", ".build\work-crm",
                  "--specpath", ".build", "--distpath", $OutputDirectory, "app.py")
     & $Python -S -m PyInstaller @options
     if ($LASTEXITCODE -ne 0) { throw "Windows build failed." }

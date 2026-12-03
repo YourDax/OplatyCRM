@@ -49,5 +49,10 @@ jobs:
         run: |
           $version = (Get-Content VERSION -Raw).Trim()
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $version" }
-          gh release create "v$version" dist/Oplati.exe --target $env:GITHUB_SHA --title "Oplati v$version" --generate-notes --latest
+          $currentTag = gh release view --json tagName --jq .tagName
+          $latestOption = '--latest'
+          if ($LASTEXITCODE -eq 0 -and $currentTag -match '^v(\d+\.\d+\.\d+)$') {
+            if ([version]$version -lt [version]$Matches[1]) { $latestOption = '--latest=false' }
+          }
+          gh release create "v$version" dist/Oplati.exe --target $env:GITHUB_SHA --title "Oplati v$version" --generate-notes $latestOption
           if ($LASTEXITCODE -ne 0) { throw "Release publication failed." }
