@@ -3,12 +3,46 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
 
-class PaymentDialog(simpledialog.Dialog):
-    def __init__(self, parent, payment=None):
+class EditDialog(simpledialog.Dialog):
+    def __init__(self, parent, title, *, theme):
+        self.theme = theme
+        super().__init__(parent, title)
+
+    def paint_body(self, frame):
+        self.theme.paint(self, bg="surface")
+        self.theme.paint(frame, bg="surface")
+
+    def buttons(self, label):
+        bar = ttk.Frame(self, padding=8)
+        ttk.Button(bar, text=label, style="Accent.TButton", command=self.ok).pack(side="left")
+        ttk.Button(bar, text="Отмена", command=self.cancel).pack(side="right")
+        bar.pack(fill="x")
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+
+
+class DealLinkDialog(EditDialog):
+    def body(self, frame):
+        self.paint_body(frame)
+        ttk.Label(frame, text="Введите ссылку на сделку или её ID.").pack(anchor="w", pady=6)
+        self.entry = ttk.Entry(frame, width=48)
+        self.entry.pack(fill="x", pady=(0, 6))
+        return self.entry
+
+    def buttonbox(self):
+        self.buttons("Применить")
+
+    def apply(self):
+        self.result = self.entry.get()
+
+
+class PaymentDialog(EditDialog):
+    def __init__(self, parent, payment=None, *, theme):
         self.payment = payment
-        super().__init__(parent, "Изменить оплату" if payment else "Добавить оплату")
+        super().__init__(parent, "Изменить оплату" if payment else "Добавить оплату", theme=theme)
 
     def body(self, frame):
+        self.paint_body(frame)
         payment = self.payment
         self.entries = []
         fields = (
@@ -24,6 +58,9 @@ class PaymentDialog(simpledialog.Dialog):
             self.entries.append(entry)
         return self.entries[0]
 
+    def buttonbox(self):
+        self.buttons("Сохранить")
+
     def validate(self):
         name, amount, quantity = (entry.get().strip() for entry in self.entries)
         amount = re.sub(r"[\s₽]", "", amount)
@@ -38,14 +75,15 @@ class PaymentDialog(simpledialog.Dialog):
         return True
 
 
-class SchoolAliasDialog(simpledialog.Dialog):
-    def __init__(self, parent, school, alias, save):
+class SchoolAliasDialog(EditDialog):
+    def __init__(self, parent, school, alias, save, *, theme):
         self.school = school
         self.alias = alias
         self.save = save
-        super().__init__(parent, "Редактировать сокращение" if school else "Добавить сокращение")
+        super().__init__(parent, "Редактировать сокращение" if school else "Добавить сокращение", theme=theme)
 
     def body(self, frame):
+        self.paint_body(frame)
         self.entries = []
         for row, (label, value) in enumerate((("Название школы", self.school), ("Сокращение", self.alias))):
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=5)
@@ -56,12 +94,7 @@ class SchoolAliasDialog(simpledialog.Dialog):
         return self.entries[1 if self.school else 0]
 
     def buttonbox(self):
-        bar = ttk.Frame(self, padding=8)
-        ttk.Button(bar, text="Сохранить", command=self.ok).pack(side="left")
-        ttk.Button(bar, text="Отмена", command=self.cancel).pack(side="right")
-        bar.pack(fill="x")
-        self.bind("<Return>", self.ok)
-        self.bind("<Escape>", self.cancel)
+        self.buttons("Сохранить")
 
     def validate(self):
         school, alias = (" ".join(entry.get().split()) for entry in self.entries)
@@ -74,19 +107,23 @@ class SchoolAliasDialog(simpledialog.Dialog):
         return True
 
 
-class ListDialog(simpledialog.Dialog):
-    def __init__(self, parent, title, text, *, can_reset=False, parser=None, hint=None):
+class ListDialog(EditDialog):
+    def __init__(self, parent, title, text, *, theme, can_reset=False, parser=None, hint=None):
         self.text = text
         self.can_reset = can_reset
         self.parser = parser
         self.hint = hint or "Вставьте список целиком. Поддерживаются строки с нумерацией."
-        super().__init__(parent, title)
+        super().__init__(parent, title, theme=theme)
 
     def body(self, frame):
+        self.paint_body(frame)
         ttk.Label(frame, text=self.hint, wraplength=430).pack(anchor="w", pady=(0, 5))
         scroll = ttk.Scrollbar(frame)
         scroll.pack(side="right", fill="y")
         self.editor = tk.Text(frame, width=55, height=15, wrap="word", undo=True, yscrollcommand=scroll.set)
+        self.theme.paint(self.editor, bg="surface", fg="text", insertbackground="text",
+                         selectbackground="selection", selectforeground="title",
+                         highlightbackground="border", highlightcolor="accent")
         self.editor.pack(side="left", fill="both", expand=True)
         self.editor.insert("1.0", self.text)
         self.editor.bind("<Control-KeyPress-a>", self.select_all)
@@ -95,7 +132,7 @@ class ListDialog(simpledialog.Dialog):
 
     def buttonbox(self):
         bar = ttk.Frame(self, padding=8)
-        ttk.Button(bar, text="Применить", command=self.ok).pack(side="left")
+        ttk.Button(bar, text="Применить", style="Accent.TButton", command=self.ok).pack(side="left")
         ttk.Button(bar, text="Вставить из буфера", command=self.paste_list).pack(side="left", padx=6)
         if self.can_reset:
             ttk.Button(bar, text="Восстановить исходное", command=self.reset).pack(side="left", padx=6)

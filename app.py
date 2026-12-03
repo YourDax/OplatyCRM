@@ -12,16 +12,17 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
 from playwright.sync_api import Error as BrowserError
 
 import updater
+from appearance import AppearanceDialog, Theme, load_appearance, save_appearance
 from class_progress import ClassProgress
 from crm_browser import AMO_URL, BrowserCrm, CrmError, CrmSnapshot, card_id
 from crm_order import parse_pasted_people, parse_pasted_rosters
-from edit_dialogs import ListDialog, PaymentDialog, SchoolAliasDialog
+from edit_dialogs import DealLinkDialog, ListDialog, PaymentDialog, SchoolAliasDialog
 from excel_report import save_report
 from payments import DailyReport, ImportErrorXlsx, key as payment_key, read_payments
 from reconciliation import (
@@ -32,26 +33,33 @@ from reconciliation import (
 )
 
 
-BG = "#EDF2F8"
-WHITE = "#FFFFFF"
-NAVY = "#162A45"
-INK = "#263A55"
-MUTED = "#536B82"
-TEAL = "#09796F"
-PALE = "#E8F5F3"
-STRIPE = "#F2F6FB"
-
 
 def money(amount: int) -> str:
     return f"{amount:,}".replace(",", " ") + " ₽"
 
 
-def add_tree(parent, **options):
-    tree = ttk.Treeview(parent, **options)
-    scroll = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
+def add_tree(parent, *, horizontal=False, **options):
+    frame = ttk.Frame(parent)
+    frame.pack(fill="both", expand=True)
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+    tree = ttk.Treeview(frame, **options)
+    scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=scroll.set)
-    tree.pack(side="left", fill="both", expand=True)
-    scroll.pack(side="right", fill="y")
+    tree.grid(row=0, column=0, sticky="nsew")
+    scroll.grid(row=0, column=1, sticky="ns")
+    if horizontal:
+        across = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        across.grid(row=1, column=0, sticky="ew")
+
+        def update_scrollbar(first, last):
+            across.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                across.grid_remove()
+            elif not across.winfo_manager():
+                across.grid()
+
+        tree.configure(xscrollcommand=update_scrollbar)
     return tree
 
 
@@ -61,7 +69,6 @@ class PaymentsApp:
         self.root.title(f"Оплаты по школам — {updater.VERSION}")
         self.root.geometry("1290x755")
         self.root.minsize(980, 590)
-        self.root.configure(bg=BG)
         self.source: Path | None = None
         self.crm = None
         self.crm_snapshot = CrmSnapshot(())
@@ -75,6 +82,9 @@ class PaymentsApp:
         self.current_class = None
         self.current_key = None
         local_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        self.appearance_path = local_dir / "Oplati" / "appearance.json"
+        self.theme = Theme(root, load_appearance(self.appearance_path))
+        self.theme.paint(root, bg="canvas")
         self.class_progress = ClassProgress(local_dir / "Oplati" / "class-progress.sqlite3")
         self.progress_keys = {}
         self.school_progress_nodes = set()
@@ -102,15 +112,17 @@ class PaymentsApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.day = tk.StringVar(value=self.yesterday().strftime("%d.%m.%Y"))
-        self.file_label = tk.StringVar(value="Выберите выгрузку оплат в формате Excel")
+        self.file_label = tk.StringVar(value="Файл Excel не выбран")
         self.crm_label = tk.StringVar(value="Подключите amoCRM для сверки с должниками")
-        self.status = tk.StringVar(value="После загрузки здесь появятся итоги сверки.")
+        self.status = tk.StringVar(value="Откройте выгрузку Excel, чтобы начать сверку.")
+        self.class_warnings = ()
+        self.appearance_reflow = None
         self.heading = tk.StringVar(value="Оплатившие")
         self.subheading = tk.StringVar(value="Выберите файл Excel и дату.")
         self.warning_label = tk.StringVar()
         self.stats = [tk.StringVar(value="—") for _ in range(4)]
-        self.configure_styles()
         self.build()
+        self.layout_appearance()
         self.day.trace_add("write", self.date_changed)
         self.root.bind("<Control-o>", lambda _: self.choose_file())
         self.root.bind("<Control-s>", lambda _: self.export())
@@ -121,117 +133,119 @@ class PaymentsApp:
     def yesterday() -> date:
         return date.today() - timedelta(days=1)
 
-    def configure_styles(self):
-        style = ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10), foreground=INK, background=WHITE)
-        style.configure("TButton", padding=(12, 8), background=STRIPE, bordercolor="#CCD9E7")
-        style.map("TButton", background=[("active", "#E0EAF5")])
-        style.configure("Accent.TButton", font=("Segoe UI Semibold", 10), background=TEAL,
-                        foreground=WHITE, bordercolor=TEAL)
-        style.map("Accent.TButton", background=[("disabled", "#DDE7EE"), ("active", "#07665E")],
-                  foreground=[("disabled", MUTED), ("!disabled", WHITE)])
-        style.configure("TEntry", padding=(7, 7), fieldbackground=WHITE, bordercolor="#CCD9E7")
-        style.configure("Treeview", rowheight=27, borderwidth=0, background=WHITE,
-                        fieldbackground=WHITE)
-        style.configure("Treeview.Heading", padding=(7, 6), font=("Segoe UI Semibold", 10),
-                        background=STRIPE, bordercolor=STRIPE)
-        style.map("Treeview", background=[("selected", "#D5EEE9")],
-                  foreground=[("selected", NAVY)])
-        style.configure("Vertical.TScrollbar", background="#DBE6F1", bordercolor=WHITE)
+    def show_settings(self):
+        AppearanceDialog(self.root, self.theme, self.apply_appearance)
+
+    def apply_appearance(self, appearance):
+        save_appearance(self.appearance_path, appearance)
+        if appearance == self.theme.appearance:
+            return
+        self.theme.apply(appearance)
+        self.layout_appearance()
+
+    def frame(self, parent, background="surface", **options):
+        return self.theme.paint(tk.Frame(parent, **options), bg=background)
+
+    def label(self, parent, *, background="surface", foreground="text", **options):
+        return self.theme.paint(tk.Label(parent, **options), bg=background, fg=foreground)
+
+    def window(self, parent):
+        return self.theme.paint(tk.Toplevel(parent), bg="surface")
 
     def build(self):
-        hero = tk.Frame(self.root, bg=NAVY)
+        hero = self.hero = self.frame(self.root, "header")
         hero.pack(fill="x")
-        tk.Label(hero, text="Оплаты по школам", font=("Segoe UI Semibold", 24),
-                 bg=NAVY, fg=WHITE).pack(anchor="w", padx=25, pady=(13, 0))
-        tk.Label(hero, text="Ежедневная сверка и списки по классам",
-                 font=("Segoe UI", 11), bg=NAVY, fg="#D0DFEE").pack(anchor="w", padx=27, pady=(0, 15))
+        self.hero_settings = ttk.Button(hero, text="Настройки", style="Header.TButton", command=self.show_settings)
+        self.hero_settings.pack(side="right", padx=18, pady=8)
+        self.title_label = self.label(hero, text="Оплаты по школам", background="header", foreground="header_text")
+        self.subtitle = self.label(hero, text="Ежедневная сверка и списки по классам",
+                                   font=("Segoe UI", 11), background="header", foreground="header_muted")
 
-        body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True, padx=22, pady=(14, 10))
-        toolbar = tk.Frame(body, bg=WHITE, padx=12, pady=10)
+        body = self.body = self.frame(self.root, "canvas")
+        body.pack(fill="both", expand=True)
+        toolbar = self.toolbar = self.frame(body, padx=12, pady=8)
         toolbar.pack(fill="x")
         self.choose_button = ttk.Button(toolbar, text="Загрузить оплаты…", command=self.choose_file)
-        self.choose_button.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 10))
-        ttk.Button(toolbar, text="История…", command=self.show_history).grid(
-            row=0, column=3, sticky="ew", padx=(8, 14))
+        self.history_button = ttk.Button(toolbar, text="История…", command=self.show_history)
         toolbar.columnconfigure(1, weight=1)
-        self.filename_widget = tk.Label(toolbar, textvariable=self.file_label, bg=WHITE, fg=INK,
-                                        anchor="w", width=1, font=("Segoe UI", 10))
-        self.filename_widget.grid(row=0, column=1, rowspan=2, sticky="ew", padx=(0, 12))
-        tk.Label(toolbar, text="Дата оплат", bg=WHITE, fg=MUTED).grid(row=0, column=2, sticky="w")
-        self.date_entry = ttk.Entry(toolbar, textvariable=self.day, width=13)
-        self.date_entry.grid(row=1, column=2, sticky="ew")
-        ttk.Button(toolbar, text="Вчера", command=self.set_yesterday).grid(row=1, column=3, padx=(8, 14))
+        self.filename_widget = self.label(toolbar, textvariable=self.file_label, anchor="w", width=1,
+                                          font=("Segoe UI", 10))
+        self.date_label = self.label(toolbar, text="Дата оплат", foreground="muted")
+        self.date_entry = ttk.Entry(toolbar, textvariable=self.day, width=12)
+        self.yesterday_button = ttk.Button(toolbar, text="Вчера", command=self.set_yesterday)
         self.export_button = ttk.Button(toolbar, text="Сохранить Excel…", style="Accent.TButton",
                                         command=self.export, state="disabled")
-        self.export_button.grid(row=0, column=4, rowspan=2, sticky="e")
         self.open_button = ttk.Button(toolbar, text="Открыть отчёт", command=self.open_report,
                                       state="disabled")
-        self.open_button.grid(row=0, column=5, rowspan=2, sticky="e", padx=(8, 0))
         self.crm_button = ttk.Button(toolbar, text="Подключить amoCRM…", command=self.connect_crm)
-        self.crm_button.grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(8, 0))
-        tk.Label(toolbar, textvariable=self.crm_label, bg=WHITE, fg=MUTED, anchor="w",
-                 width=1, font=("Segoe UI", 10)).grid(
-                    row=2, column=1, columnspan=3, sticky="ew", padx=(0, 12), pady=(8, 0))
-        crm_actions = tk.Frame(toolbar, bg=WHITE)
-        crm_actions.grid(row=2, column=4, columnspan=2, sticky="e", pady=(8, 0))
-        ttk.Button(crm_actions, text="Сокращения школ…", command=self.show_school_aliases).pack(side="left", padx=(0, 8))
-        self.compare_button = ttk.Button(crm_actions, text="Сверка с должниками", command=self.show_comparison,
+        self.crm_status = self.label(toolbar, textvariable=self.crm_label, foreground="muted", anchor="w",
+                                     width=1, font=("Segoe UI", 10))
+        self.crm_actions = self.frame(toolbar)
+        ttk.Button(self.crm_actions, text="Сокращения школ…", command=self.show_school_aliases).pack(
+            side="left", padx=(0, 8))
+        self.compare_button = ttk.Button(self.crm_actions, text="Сверка с должниками", command=self.show_comparison,
                                          state="disabled")
         self.compare_button.pack(side="left")
 
-        metrics = tk.Frame(body, bg=BG)
-        metrics.pack(fill="x", pady=12)
+        metrics = self.metrics = self.frame(body, "canvas")
+        metrics.pack(fill="x")
+        self.metric_cards = []
         for index, label in enumerate(("Школы", "Классы и группы", "Оплаты", "Сумма за день")):
             metrics.columnconfigure(index, weight=1, uniform="stats")
-            card = tk.Frame(metrics, bg=WHITE, padx=12, pady=7)
-            card.grid(row=0, column=index, sticky="ew", padx=(0, 8 if index < 3 else 0))
-            tk.Label(card, text=label, bg=WHITE, fg=MUTED).pack(anchor="w")
-            tk.Label(card, textvariable=self.stats[index], bg=WHITE, fg=NAVY,
-                     font=("Segoe UI Semibold", 17)).pack(anchor="w")
+            card = self.frame(metrics, padx=12, pady=7)
+            label = self.label(card, text=label, foreground="muted")
+            value = self.label(card, textvariable=self.stats[index], foreground="title")
+            self.metric_cards.append((card, label, value))
 
-        content = ttk.Panedwindow(body, orient="horizontal")
+        content = self.content = ttk.Panedwindow(body, orient="horizontal")
         content.pack(fill="both", expand=True)
-        left = tk.Frame(content, bg=WHITE, width=340, padx=10, pady=10)
-        right = tk.Frame(content, bg=WHITE, width=640, padx=10, pady=10)
+        left = self.school_panel = self.frame(content, width=340, padx=10, pady=10)
+        right = self.workspace = self.frame(content, width=640, padx=10, pady=10)
         content.add(left, weight=1)
         content.add(right, weight=2)
-        tk.Label(left, text="Школы и классы", bg=WHITE, fg=NAVY,
+        content.bind("<Configure>", self.resize_school_panel)
+        self.label(left, text="Школы и классы", foreground="title",
                  font=("Segoe UI Semibold", 14)).pack(anchor="w", pady=(1, 8))
         self.schools = add_tree(left, columns=("count", "processed"), selectmode="browse")
         self.schools.heading("#0", text="Школа / класс", anchor="w")
-        self.schools.column("#0", width=245, minwidth=145)
+        self.schools.column("#0", width=245, minwidth=100)
         self.schools.heading("count", text="Оплат", anchor="center")
         self.schools.column("count", width=70, minwidth=54, stretch=False, anchor="center")
         self.schools.heading("processed", text="Готово", anchor="center")
         self.schools.column("processed", width=66, minwidth=66, stretch=False, anchor="center")
-        self.schools.tag_configure("school", background=PALE, font=("Segoe UI Semibold", 10))
-        self.schools.tag_configure("processed_school", background="#AFE3B9", foreground="#155532",
-                                   font=("Segoe UI Semibold", 10))
-        self.schools.tag_configure("processed_class", background="#D8F3DE", foreground="#155532")
+        self.theme.tag(self.schools, "school", background="group")
+        self.theme.tag(self.schools, "processed_school", background="done_group", foreground="done_text")
+        self.theme.tag(self.schools, "processed_class", background="done", foreground="done_text")
+        for tag in ("school", "processed_school"):
+            self.schools.tag_configure(tag, font=("Segoe UI Semibold", 10))
         self.schools.bind("<<TreeviewSelect>>", self.show_selection)
         self.schools.bind("<Button-1>", self.click_class_progress)
         self.schools.bind("<space>", lambda _event: self.toggle_class_progress(self.schools.focus()))
 
-        tk.Label(right, textvariable=self.heading, bg=WHITE, fg=NAVY,
-                 font=("Segoe UI Semibold", 14)).pack(anchor="w")
-        tk.Label(right, textvariable=self.subheading, bg=WHITE, fg=MUTED,
-                 font=("Segoe UI", 10)).pack(anchor="w", pady=(0, 8))
-        self.alias_frame = tk.Frame(right, bg=WHITE)
-        tk.Label(self.alias_frame, text="Сокращение в amoCRM", bg=WHITE, fg=NAVY).pack(side="left", padx=(0, 8))
+        heading = self.class_heading = self.label(right, textvariable=self.heading, foreground="title", justify="left",
+                             font=("Segoe UI Semibold", 14))
+        heading.pack(fill="x", anchor="w")
+        heading.configure(anchor="w")
+        heading.bind("<Configure>", lambda event: self.wrap_class_heading(event.width))
+        self.details_bar = self.frame(right)
+        self.details_bar.pack(fill="x", pady=(0, 5))
+        self.details_label = self.label(self.details_bar, textvariable=self.subheading, foreground="muted",
+                                        font=("Segoe UI", 10), anchor="w")
+        self.alias_frame = self.frame(self.details_bar)
+        self.alias_label = self.label(self.alias_frame, text="Сокращение в amoCRM", foreground="title")
+        self.alias_label.pack(side="left", padx=(0, 8))
         self.school_alias = tk.StringVar()
-        alias_entry = ttk.Entry(self.alias_frame, textvariable=self.school_alias, width=20)
+        alias_entry = self.alias_entry = ttk.Entry(self.alias_frame, textvariable=self.school_alias, width=20)
         alias_entry.pack(side="left", padx=(0, 8))
         alias_entry.bind("<Return>", lambda _event: self.save_school_alias())
         self.alias_button = ttk.Button(self.alias_frame, text="Сохранить", command=self.save_school_alias)
         self.alias_button.pack(side="left")
-        self.alias_status = tk.Label(self.alias_frame, bg=WHITE, fg=MUTED, font=("Segoe UI Semibold", 10))
+        self.alias_status = self.label(self.alias_frame, foreground="muted", font=("Segoe UI Semibold", 10))
         self.alias_status.pack(side="left", padx=(8, 0))
         self.school_alias.trace_add("write", self.update_alias_status)
         self.tabs = ttk.Notebook(right)
         self.tabs.pack(fill="both", expand=True)
+        self.tabs.enable_traversal()
         comparison_tab = ttk.Frame(self.tabs, padding=4)
         order_tab = ttk.Frame(self.tabs, padding=4)
         crm_debt_tab = ttk.Frame(self.tabs, padding=4)
@@ -244,29 +258,29 @@ class PaymentsApp:
         debt_tab = ttk.Frame(comparison_panes, padding=(4, 0, 0, 0))
         comparison_panes.add(paid_tab, weight=3)
         comparison_panes.add(debt_tab, weight=2)
-        ttk.Label(paid_tab, text="Оплаты из выгрузки", font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(1, 4))
-        ttk.Label(debt_tab, text="Должники после сверки", font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(1, 4))
-        payment_actions = ttk.Frame(paid_tab)
+        ttk.Label(paid_tab, text="Оплаты из выгрузки", font=("Segoe UI Semibold", 11)).pack(anchor="w", pady=(0, 2))
+        self.debt_heading = ttk.Label(debt_tab, font=("Segoe UI Semibold", 11))
+        self.debt_heading.pack(anchor="w", pady=(0, 2))
+        payment_actions = self.payment_actions = ttk.Frame(paid_tab)
         payment_actions.pack(side="bottom", fill="x", pady=(5, 0))
         self.add_payment_button = ttk.Button(payment_actions, text="Добавить", command=lambda: self.edit_payment(add=True))
         self.edit_payment_button = ttk.Button(payment_actions, text="Изменить", command=self.edit_payment)
         self.delete_payment_button = ttk.Button(payment_actions, text="Удалить", command=self.delete_payment)
         self.reset_payments_button = ttk.Button(payment_actions, text="Восстановить", command=self.reset_payments)
-        for button in (self.add_payment_button, self.edit_payment_button, self.delete_payment_button, self.reset_payments_button):
-            button.pack(side="left", padx=(0, 4))
-        self.names = add_tree(paid_tab, columns=("name", "amount", "quantity", "comparison"),
+        self.names = add_tree(paid_tab, horizontal=True, columns=("name", "amount", "quantity", "comparison"),
                               show="headings", selectmode="browse")
         for column, title, width, minimum, anchor, stretch in (
             ("name", "Имя в выгрузке", 142, 85, "w", True),
-            ("amount", "Оплачено", 78, 70, "e", False),
+            ("amount", "Оплата", 78, 70, "e", False),
             ("quantity", "Поз.", 42, 42, "center", False),
             ("comparison", "Сверка", 92, 82, "w", False),
         ):
             self.names.heading(column, text=title, anchor=anchor)
             self.names.column(column, width=width, minwidth=minimum, anchor=anchor, stretch=stretch)
-        self.names.tag_configure("stripe", background=STRIPE)
-        self.names.tag_configure("class", background=PALE, font=("Segoe UI Semibold", 10))
-        self.names.tag_configure("review", background="#FFF2D6")
+        self.theme.tag(self.names, "stripe", background="stripe")
+        self.theme.tag(self.names, "class", background="group")
+        self.names.tag_configure("class", font=("Segoe UI Semibold", 10))
+        self.theme.tag(self.names, "review", background="warning", foreground="warning_text")
         self.names.bind("<<TreeviewSelect>>", lambda _event: self.update_edit_buttons())
         self.names.bind("<Double-1>", lambda _event: self.edit_payment())
         self.order_caption = ttk.Label(order_tab)
@@ -274,55 +288,228 @@ class PaymentsApp:
         self.crm_debt_caption = ttk.Label(crm_debt_tab)
         self.crm_debt_caption.pack(anchor="w", pady=(3, 5))
         self.list_buttons = {}
-        debt_actions = ttk.Frame(debt_tab)
+        debt_actions = self.debt_actions = ttk.Frame(debt_tab)
         debt_actions.pack(side="bottom", fill="x", pady=(5, 0))
         self.remove_debtors_button = ttk.Button(debt_actions, text="Убрать выбранных", command=self.remove_debtors)
-        self.remove_debtors_button.pack(side="left", padx=(0, 4))
         for section, tab in (("order", order_tab), ("raw", crm_debt_tab), ("result", debt_actions)):
             actions = tab
             if section != "result":
                 actions = ttk.Frame(tab)
                 actions.pack(side="bottom", fill="x", pady=(5, 0))
             button = ttk.Button(actions, text="Редактировать…", command=lambda key=section: self.edit_list(key))
-            button.pack(side="left")
+            if section != "result":
+                button.pack(side="left")
             self.list_buttons[section] = button
         self.crm_debt_text = self.build_readonly_text(crm_debt_tab)
         self.debt_caption = ttk.Label(debt_tab)
-        self.debt_caption.pack(anchor="w", pady=(3, 5))
+        self.debt_caption.bind("<Configure>", lambda event: self.debt_caption.configure(
+            wraplength=max(1, event.width)))
         self.order_names = self.build_roster(order_tab)
         self.debt_names = self.build_roster(debt_tab, selectmode="extended")
         self.debt_names.bind("<<TreeviewSelect>>", lambda _event: self.update_edit_buttons())
         self.debt_names.bind("<Delete>", self.remove_debtors)
-        class_actions = tk.Frame(right, bg=WHITE)
+        class_actions = self.class_actions = self.frame(right)
         class_actions.pack(side="bottom", fill="x", before=self.tabs, pady=(8, 0))
         self.copy_button = ttk.Button(class_actions, text="Скопировать список должников",
                                         command=self.copy_debtors, state="disabled")
-        self.copy_button.pack(side="right")
         self.write_debt_button = ttk.Button(class_actions, text="Обновить долг в amoCRM",
                                               command=self.write_debt, state="disabled")
-        self.write_debt_button.pack(side="left")
         self.open_deal_button = ttk.Button(class_actions, text="Открыть в amoCRM",
                                            command=self.open_selected_deal, state="disabled")
-        self.open_deal_button.pack(side="left", padx=5)
         self.paste_rosters_button = ttk.Button(class_actions, text="Вставить заказ и долг…",
                                               command=self.paste_rosters)
-        self.paste_rosters_button.pack(side="left")
-        self.class_warnings_frame = tk.Frame(right, bg="#FFF2D6", padx=8, pady=4)
-        self.class_warnings_title = tk.Label(self.class_warnings_frame, bg="#FFF2D6", fg="#65400D",
+        self.class_warning_button = ttk.Button(right, style="Warning.TButton",
+                                               command=self.show_class_warning_details)
+        self.class_warnings_frame = self.frame(right, "warning", padx=8, pady=4)
+        self.class_warnings_title = self.label(self.class_warnings_frame, background="warning", foreground="warning_text",
                                              font=("Segoe UI Semibold", 10))
         self.class_warnings_title.pack(anchor="w")
         self.class_warnings_text = self.build_readonly_text(
-            self.class_warnings_frame, height=3, background="#FFF2D6", foreground="#65400D",
+            self.class_warnings_frame, height=3, background="warning", foreground="warning_text",
         )
-        footer = tk.Frame(body, bg=BG)
-        footer.pack(fill="x", pady=(8, 0))
-        tk.Label(footer, textvariable=self.status, bg=BG, fg=MUTED, anchor="w",
+        footer = self.frame(body, "canvas")
+        footer.pack(side="bottom", fill="x", pady=(5, 0), before=content)
+        self.label(footer, textvariable=self.status, background="canvas", foreground="muted", anchor="w", width=1,
                  font=("Segoe UI", 10)).pack(side="left", fill="x", expand=True)
         self.warning_button = ttk.Button(footer, textvariable=self.warning_label, command=self.show_warnings)
         self.warning_button.pack(side="right")
         self.warning_label.set("Предупреждения")
         self.warning_button.state(["disabled"])
+        for panel in (self.class_actions, self.payment_actions, self.debt_actions):
+            panel.bind("<Configure>", self.resize_actions)
+        self.root.bind("<Configure>", self.resize_window, add="+")
         self.update_edit_buttons()
+
+    def wrap_class_heading(self, width):
+        self.class_heading.configure(wraplength=max(1, width) if self.theme.appearance.modern else 0)
+
+    def resize_window(self, event):
+        if event.widget is self.root:
+            self.adjust_density()
+
+    def adjust_density(self):
+        modern = self.theme.appearance.modern
+        compact = not modern and 1 < self.root.winfo_height() < 790
+        if getattr(self, "compact_classic", None) == compact:
+            return
+        self.compact_classic = compact
+        self.theme.configure_density(compact)
+        if not modern:
+            self.title_label.configure(font=("Segoe UI Semibold", 18 if compact else 24))
+            self.title_label.pack_configure(pady=(4, 0) if compact else (13, 0))
+            self.subtitle.configure(font=("Segoe UI", 9 if compact else 11))
+            self.subtitle.pack_configure(pady=(0, 4) if compact else (0, 15))
+            self.hero_settings.pack_configure(pady=4 if compact else 8)
+            self.toolbar.configure(pady=4 if compact else 10)
+            self.body.pack_configure(pady=(6, 5) if compact else (14, 10))
+            self.metrics.pack_configure(pady=5 if compact else 12)
+            for card, _, value in self.metric_cards:
+                card.configure(pady=1 if compact else 7)
+                value.configure(font=("Segoe UI Semibold", 12 if compact else 17))
+            self.workspace.configure(pady=5 if compact else 10)
+        concise = modern or compact
+        self.copy_button.configure(text="Скопировать должников" if concise else "Скопировать список должников",
+                                   style="Accent.TButton" if modern else "TButton")
+        self.paste_rosters_button.configure(text="Вставить списки…" if concise else "Вставить заказ и долг…")
+        self.open_deal_button.configure(text="Открыть сделку" if concise else "Открыть в amoCRM")
+        self.write_debt_button.configure(text="Обновить долг" if concise else "Обновить долг в amoCRM")
+        self.reset_payments_button.configure(text="Сбросить" if concise else "Восстановить")
+        self.remove_debtors_button.configure(text="Исключить" if concise else "Убрать выбранных")
+        self.layout_class_details()
+        self.layout_debt_caption()
+        self.layout_class_warnings()
+        self.reflow_actions()
+
+    def layout_appearance(self):
+        modern = self.theme.appearance.modern
+        self.title_label.pack_forget()
+        self.subtitle.pack_forget()
+        self.hero_settings.pack_configure(pady=8)
+        self.title_label.configure(font=("Segoe UI Semibold", 18 if modern else 24))
+        self.title_label.pack(anchor="w", padx=18 if modern else 25, pady=(6, 6) if modern else (13, 0))
+        if not modern:
+            self.subtitle.pack(anchor="w", padx=27, pady=(0, 15))
+        self.body.pack_configure(padx=14 if modern else 22, pady=(10, 8) if modern else (14, 10))
+        self.metrics.pack_configure(pady=6 if modern else 12)
+        for panel in (self.school_panel, self.workspace):
+            panel.configure(padx=8 if modern else 10, pady=6 if modern else 10)
+        self.alias_label.configure(text="Сокращение amoCRM" if modern else "Сокращение в amoCRM")
+        self.alias_entry.configure(width=13 if modern else 20)
+        self.toolbar.configure(pady=5 if modern else 10)
+
+        for widget in self.toolbar.grid_slaves():
+            widget.grid_forget()
+        if modern:
+            self.choose_button.configure(text="Загрузить Excel…", style="Accent.TButton")
+            self.export_button.configure(style="TButton")
+            self.choose_button.grid(row=0, column=0, sticky="w", padx=(0, 8))
+            self.filename_widget.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+            for column, widget in enumerate((self.date_label, self.date_entry, self.yesterday_button,
+                                             self.history_button, self.export_button, self.open_button), start=2):
+                widget.grid(row=0, column=column, sticky="w", padx=(0, 6 if column < 7 else 0))
+            crm_row, crm_span, crm_column, crm_actions_span = 1, 4, 5, 3
+        else:
+            self.choose_button.configure(text="Загрузить оплаты…", style="TButton")
+            self.export_button.configure(style="Accent.TButton")
+            self.choose_button.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 10))
+            self.filename_widget.grid(row=0, column=1, rowspan=2, sticky="ew", padx=(0, 12))
+            self.date_label.grid(row=0, column=2, sticky="w")
+            self.date_entry.grid(row=1, column=2, sticky="ew")
+            self.history_button.grid(row=0, column=3, sticky="ew", padx=(8, 14))
+            self.yesterday_button.grid(row=1, column=3, padx=(8, 14))
+            self.export_button.grid(row=0, column=4, rowspan=2, sticky="e")
+            self.open_button.grid(row=0, column=5, rowspan=2, sticky="e", padx=(8, 0))
+            crm_row, crm_span, crm_column, crm_actions_span = 2, 3, 4, 2
+        gap = (4, 0) if modern else (8, 0)
+        self.crm_button.grid(row=crm_row, column=0, sticky="w", padx=(0, 10), pady=gap)
+        self.crm_status.grid(row=crm_row, column=1, columnspan=crm_span, sticky="ew", padx=(0, 8), pady=gap)
+        self.crm_actions.grid(row=crm_row, column=crm_column, columnspan=crm_actions_span, sticky="e", pady=gap)
+
+        for index, (card, label, value) in enumerate(self.metric_cards):
+            card.grid(row=0, column=index, sticky="ew", padx=(0, 1 if modern else 8) if index < 3 else 0)
+            card.configure(pady=3 if modern else 7)
+            label.pack_forget()
+            value.pack_forget()
+            value.configure(font=("Segoe UI Semibold", 13 if modern else 17))
+            if modern:
+                label.pack(side="left")
+                value.pack(side="left", padx=(8, 0))
+            else:
+                label.pack(anchor="w")
+                value.pack(anchor="w")
+
+        self.action_layouts = {}
+        self.compact_classic = None
+        self.wrap_class_heading(self.class_heading.winfo_width())
+        self.adjust_density()
+        if self.appearance_reflow is not None:
+            self.root.after_cancel(self.appearance_reflow)
+        self.appearance_reflow = self.root.after_idle(self.reflow_appearance)
+
+    def layout_class_details(self):
+        self.details_label.pack_forget()
+        self.alias_frame.pack_forget()
+        if self.theme.appearance.modern or self.compact_classic:
+            if self.alias_school:
+                self.alias_frame.pack(side="right", padx=(6, 0))
+            self.details_label.pack(side="left", fill="x", expand=True)
+        else:
+            self.details_label.pack(anchor="w", pady=(0, 3))
+            if self.alias_school:
+                self.alias_frame.pack(fill="x")
+
+    def reflow_appearance(self):
+        self.appearance_reflow = None
+        self.resize_school_panel()
+        self.reflow_actions()
+
+    def reflow_actions(self):
+        for panel in (self.class_actions, self.payment_actions, self.debt_actions):
+            self.layout_actions(panel)
+
+    def resize_school_panel(self, _event=None):
+        if self.theme.appearance.modern and self.content.winfo_width() > 1:
+            upper = round(self.content.winfo_width() * 0.30)
+            if self.content.sashpos(0) > upper:
+                self.content.sashpos(0, upper)
+
+    def resize_actions(self, event):
+        self.layout_actions(event.widget)
+
+    def layout_actions(self, panel):
+        modern = self.theme.appearance.modern
+        class_panel = panel is self.class_actions
+        if class_panel:
+            buttons = (self.paste_rosters_button, self.open_deal_button, self.write_debt_button, self.copy_button)
+        elif panel is self.payment_actions:
+            buttons = (self.add_payment_button, self.edit_payment_button,
+                       self.delete_payment_button, self.reset_payments_button)
+        else:
+            buttons = (self.remove_debtors_button, self.list_buttons["result"])
+        width = panel.winfo_width()
+        narrow = width > 1 and sum(button.winfo_reqwidth() + 5 for button in buttons) > width
+        if self.action_layouts.get(panel) == (modern, narrow):
+            return
+        self.action_layouts[panel] = (modern, narrow)
+        for button in buttons:
+            button.pack_forget()
+            button.grid_forget()
+        if not modern and not narrow:
+            if class_panel:
+                self.copy_button.pack(side="right")
+                self.write_debt_button.pack(side="left")
+                self.open_deal_button.pack(side="left", padx=5)
+                self.paste_rosters_button.pack(side="left")
+            else:
+                for button in buttons:
+                    button.pack(side="left", padx=(0, 4))
+            return
+
+        if narrow and class_panel:
+            buttons = (self.paste_rosters_button, self.copy_button, self.open_deal_button, self.write_debt_button)
+        columns = (1 if len(buttons) == 2 else 2) if narrow else len(buttons)
+        for index, button in enumerate(buttons):
+            button.grid(row=index // columns, column=index % columns, sticky="w", padx=(0, 5), pady=(0, 3))
 
     @staticmethod
     def build_roster(parent, *, selectmode="browse"):
@@ -333,12 +520,12 @@ class PaymentsApp:
         tree.column("name", width=210, minwidth=110)
         return tree
 
-    @staticmethod
-    def build_readonly_text(parent, *, height=5, background=WHITE, foreground=INK):
-        frame = tk.Frame(parent, bg=background)
+    def build_readonly_text(self, parent, *, height=5, background="surface", foreground="text"):
+        frame = self.frame(parent, background)
         frame.pack(fill="both", expand=True)
         notes = tk.Text(frame, height=height, width=1, wrap="word", borderwidth=0, highlightthickness=0,
-                        background=background, foreground=foreground, font=("Segoe UI", 10), state="disabled")
+                        font=("Segoe UI", 10), state="disabled")
+        self.theme.paint(notes, bg=background, fg=foreground, selectbackground="selection", selectforeground="title")
         scroll = ttk.Scrollbar(frame, orient="vertical", command=notes.yview)
         notes.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -391,7 +578,7 @@ class PaymentsApp:
         if not reports:
             messagebox.showinfo("История", "История появится после загрузки выгрузки оплат.", parent=self.root)
             return
-        dialog = tk.Toplevel(self.root)
+        dialog = self.window(self.root)
         dialog.title("История отчётов")
         dialog.geometry("900x380")
         dialog.transient(self.root)
@@ -608,11 +795,11 @@ class PaymentsApp:
         comparison = self.comparison()
         if comparison is None:
             return
-        window = tk.Toplevel(self.root)
+        window = self.window(self.root)
         window.title("Сверка с должниками")
         window.geometry("1070x520")
         window.minsize(890, 360)
-        window.configure(bg=WHITE, padx=14, pady=12)
+        window.configure(padx=14, pady=12)
         window.transient(self.root)
         window.grab_set()
         heading = ttk.Label(window)
@@ -629,7 +816,7 @@ class PaymentsApp:
         for column, label, width in columns:
             tree.heading(column, text=label, anchor="w")
             tree.column(column, width=width, minwidth=65, anchor="w")
-        tree.tag_configure("review", background="#FFF2D6")
+        self.theme.tag(tree, "review", background="warning", foreground="warning_text")
         detail = ttk.Label(actions, wraplength=950)
         detail.pack(fill="x", pady=(0, 7))
         items = ()
@@ -699,10 +886,10 @@ class PaymentsApp:
         refresh()
 
     def choose_person(self, parent, item, apply_person):
-        picker = tk.Toplevel(parent)
+        picker = self.window(parent)
         picker.title("Участник по оплате")
         picker.geometry("580x360")
-        picker.configure(bg=WHITE, padx=12, pady=12)
+        picker.configure(padx=12, pady=12)
         picker.transient(parent)
         picker.grab_set()
         ttk.Label(picker, text=f"Оплата: {item.payment.name} · {money(item.payment.amount)}",
@@ -733,10 +920,10 @@ class PaymentsApp:
         choices.bind("<Double-1>", select_person)
 
     def choose_deal(self, parent, item, refresh):
-        picker = tk.Toplevel(parent)
+        picker = self.window(parent)
         picker.title("Сопоставить класс с карточкой amoCRM")
         picker.geometry("790x380")
-        picker.configure(bg=WHITE, padx=12, pady=12)
+        picker.configure(padx=12, pady=12)
         picker.transient(parent)
         picker.grab_set()
         identity = mapping_key(item.payment)
@@ -798,7 +985,7 @@ class PaymentsApp:
         def add_by_link():
             if self.crm_busy:
                 return
-            value = simpledialog.askstring("Сделка amoCRM", "Введите ссылку на сделку или её ID.", parent=picker)
+            value = DealLinkDialog(picker, "Сделка amoCRM", theme=self.theme).result
             if value is None:
                 return
             id_ = card_id(value)
@@ -847,6 +1034,8 @@ class PaymentsApp:
         for variable, value in zip(self.stats, values):
             variable.set(value)
         message = f"Оплаты за {report.day:%d.%m.%Y}"
+        if report.count:
+            message += "  ·  Выберите нужный класс слева."
         if report.review:
             message += f"  ·  Строк для проверки в Excel: {len(report.review)}"
         self.status.set(message)
@@ -1010,7 +1199,7 @@ class PaymentsApp:
                 self.render_progress(node)
 
     def show_school_aliases(self):
-        dialog = tk.Toplevel(self.root)
+        dialog = self.window(self.root)
         dialog.title("Сокращения школ")
         dialog.geometry("800x400")
         dialog.minsize(475, 240)
@@ -1057,6 +1246,7 @@ class PaymentsApp:
             editor = SchoolAliasDialog(
                 dialog, school, alias,
                 lambda name, code, parent: self.change_school_alias(name, code, key, parent=parent),
+                theme=self.theme,
             )
             dialog.grab_set()
             if editor.result is not None:
@@ -1098,9 +1288,7 @@ class PaymentsApp:
         self.alias_school = school
         if school:
             self.school_alias.set(self.school_aliases.get(normalize(school), ""))
-            self.alias_frame.pack(fill="x", pady=(0, 8), before=self.tabs)
-        else:
-            self.alias_frame.pack_forget()
+        self.layout_class_details()
 
     def update_alias_status(self, *_):
         if not self.alias_school:
@@ -1108,11 +1296,14 @@ class PaymentsApp:
         saved = self.school_aliases.get(normalize(self.alias_school), "")
         current = " ".join(self.school_alias.get().split())
         if current != saved:
-            self.alias_status.configure(text="Не сохранено", fg="#8A5500")
+            self.alias_status.configure(text="Не сохранено")
+            self.theme.paint(self.alias_status, fg="warning_text")
         elif saved:
-            self.alias_status.configure(text="✓ Сохранено", fg=TEAL)
+            self.alias_status.configure(text="✓ Сохранено")
+            self.theme.paint(self.alias_status, fg="accent")
         else:
-            self.alias_status.configure(text="", fg=MUTED)
+            self.alias_status.configure(text="")
+            self.theme.paint(self.alias_status, fg="muted")
 
     def save_school_alias(self, *, restart=True):
         if not self.alias_school:
@@ -1153,7 +1344,8 @@ class PaymentsApp:
         if active_key in changed_keys:
             self.school_alias.set(aliases.get(active_key, ""))
             if active_key not in aliases:
-                self.alias_status.configure(text="✓ Сброшено", fg=TEAL)
+                self.alias_status.configure(text="✓ Сброшено")
+                self.theme.paint(self.alias_status, fg="accent")
         self.status.set(f"Сокращение в amoCRM сохранено: {alias}" if alias else "Сокращение школы удалено.")
         if self.report is None or not any(normalize(item.name) in changed_keys for item in self.report.schools):
             return True
@@ -1285,10 +1477,16 @@ class PaymentsApp:
         self.debt_names.delete(*self.debt_names.get_children())
         self.set_readonly_text(self.crm_debt_text, "")
         if not view:
-            caption = "Выберите класс." if self.crm else "Подключите amoCRM и загрузите оплаты."
+            if self.report is None:
+                caption = "Сначала загрузите Excel."
+            elif self.crm:
+                caption = "Выберите класс слева."
+            else:
+                caption = "Подключите amoCRM или вставьте списки вручную."
             self.order_caption.configure(text=caption)
             self.crm_debt_caption.configure(text=caption)
             self.debt_caption.configure(text=caption)
+            self.layout_debt_caption()
             self.show_class_warnings(())
             return
         people_on_order = view.order_people
@@ -1318,10 +1516,11 @@ class PaymentsApp:
         elif view.can_copy:
             debt = f"Должников: {len(view.debtors)}   ·   Зачтено оплат: {len(view.credited)}"
         elif view.deal:
-            debt = view.deal.list_issue or "Список должников недоступен."
+            debt = view.deal.list_issue or "Оплаты видны в таблице слева. Для сверки нужен список должников."
         else:
             debt = "Нужно сопоставить карточку класса."
         self.debt_caption.configure(text=debt)
+        self.layout_debt_caption()
         for tree, people in ((self.order_names, people_on_order), (self.debt_names, view.debtors)):
             for index, person in enumerate(people):
                 tree.insert("", "end", iid=str(index), values=(person,))
@@ -1330,6 +1529,19 @@ class PaymentsApp:
         if unlinked:
             warnings = ("Проверьте несопоставленные оплаты перед копированием.", *warnings)
         self.show_class_warnings(warnings)
+
+    def layout_debt_caption(self):
+        view = self.class_view
+        compact_details = self.theme.appearance.modern or self.compact_classic
+        counts_in_heading = compact_details and view is not None and view.can_copy
+        if counts_in_heading:
+            self.debt_heading.configure(text=f"Должники · {len(view.debtors)}   /   Зачтено · {len(view.credited)}")
+        else:
+            self.debt_heading.configure(text="Должники после сверки")
+        has_manual_result = (self.current_key, "result") in self.list_edits
+        self.debt_caption.pack_forget()
+        if not counts_in_heading or has_manual_result:
+            self.debt_caption.pack(fill="x", anchor="w", before=self.debt_names.master, pady=(0, 4))
 
     def update_write_button(self):
         view = self.class_view
@@ -1400,7 +1612,7 @@ class PaymentsApp:
         payment = next((p for p in group.payments if selected and p.order_id == selected[0]), None)
         if not add and payment is None:
             return
-        values = PaymentDialog(self.root, None if add else payment).result
+        values = PaymentDialog(self.root, None if add else payment, theme=self.theme).result
         if values is None:
             return
         name, amount, quantity = values
@@ -1470,7 +1682,7 @@ class PaymentsApp:
             return
         key = self.current_key
         edited = ListDialog(
-            self.root, "Вставить заказ и долг", "", parser=parse_pasted_rosters,
+            self.root, "Вставить заказ и долг", "", theme=self.theme, parser=parse_pasted_rosters,
             hint="Вставьте участников заказа, затем строку «Долг:» и список должников. "
                  "Если должников нет, напишите «Долг: нет».",
         ).result
@@ -1491,7 +1703,7 @@ class PaymentsApp:
         else:
             tree = self.order_names if section == "order" else self.debt_names
             initial = "\n".join(str(tree.set(row, "name")) for row in tree.get_children())
-        edited = ListDialog(self.root, titles[section], initial,
+        edited = ListDialog(self.root, titles[section], initial, theme=self.theme,
                             can_reset=key in self.list_edits).result
         if edited is None:
             return
@@ -1544,13 +1756,36 @@ class PaymentsApp:
         return "break"
 
     def show_class_warnings(self, warnings):
+        self.class_warnings = tuple(warnings)
         self.set_readonly_text(self.class_warnings_text, "\n".join(f"• {reason}" for reason in warnings))
+        self.layout_class_warnings()
+
+    def layout_class_warnings(self):
+        warnings = self.class_warnings
+        self.class_warning_button.pack_forget()
         if not warnings:
             self.class_warnings_frame.pack_forget()
+            return
+        if self.theme.appearance.modern or self.compact_classic:
+            self.class_warnings_frame.pack_forget()
+            self.class_warning_button.configure(text=f"Предупреждения по классу · {len(warnings)} — Подробнее…")
+            self.class_warning_button.pack(side="bottom", fill="x", before=self.tabs, pady=(5, 0))
             return
         self.class_warnings_title.configure(text=f"Предупреждения по классу · {len(warnings)}")
         self.class_warnings_text.configure(height=min(4, max(2, len(warnings))))
         self.class_warnings_frame.pack(side="bottom", fill="x", before=self.tabs, pady=(8, 0))
+
+    def show_class_warning_details(self):
+        window = self.window(self.root)
+        window.title("Предупреждения по классу")
+        window.geometry("620x250")
+        window.transient(self.root)
+        content = ttk.Frame(window, padding=12)
+        content.pack(fill="both", expand=True)
+        ttk.Button(content, text="Закрыть", command=window.destroy).pack(side="bottom", anchor="e", pady=(8, 0))
+        notes = self.build_readonly_text(content, height=8)
+        self.set_readonly_text(notes, "\n".join(f"• {reason}" for reason in self.class_warnings))
+        window.bind("<Escape>", lambda _event: window.destroy())
 
     def copy_debtors(self):
         if not self.class_view or not self.class_view.can_copy:
@@ -1563,7 +1798,7 @@ class PaymentsApp:
     def show_warnings(self):
         if not self.import_warnings:
             return
-        window = tk.Toplevel(self.root)
+        window = self.window(self.root)
         window.title("Предупреждения по оплатам и сделкам")
         window.geometry("1060x460")
         window.transient(self.root)
@@ -1616,6 +1851,8 @@ class PaymentsApp:
                                      parent=self.root)
 
     def close(self):
+        if self.appearance_reflow is not None:
+            self.root.after_cancel(self.appearance_reflow)
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.browser_crm.stop.set()
         self.crm_pool.submit(self.browser_crm.close)

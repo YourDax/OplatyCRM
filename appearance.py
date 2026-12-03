@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+from weakref import WeakKeyDictionary
+
+
+@dataclass(frozen=True)
+class Palette:
+    canvas: str
+    surface: str
+    text: str
+    muted: str
+    title: str
+    header: str
+    header_text: str
+    header_muted: str
+    border: str
+    stripe: str
+    hover: str
+    accent: str
+    accent_hover: str
+    on_accent: str
+    selection: str
+    group: str
+    done: str
+    done_group: str
+    done_text: str
+    warning: str
+    warning_text: str
+    disabled: str
+    disabled_text: str
+    scroll: str
+
+
+SCHEMES = {
+    "teal": ("Бирюза", Palette(
+        canvas="#EDF2F8", surface="#FFFFFF", text="#263A55", muted="#536B82",
+        title="#162A45", header="#162A45", header_text="#FFFFFF", header_muted="#D0DFEE",
+        border="#CCD9E7", stripe="#F2F6FB", hover="#E0EAF5", accent="#09796F",
+        accent_hover="#07665E", on_accent="#FFFFFF", selection="#D5EEE9", group="#E8F5F3",
+        done="#D8F3DE", done_group="#AFE3B9", done_text="#155532", warning="#FFF2D6",
+        warning_text="#65400D", disabled="#DDE7EE", disabled_text="#536B82", scroll="#DBE6F1",
+    )),
+    "graphite": ("Графит", Palette(
+        canvas="#191D25", surface="#232A35", text="#EBF0F7", muted="#B5C4D7",
+        title="#F3F7FC", header="#151B25", header_text="#F3F7FC", header_muted="#B5C4D7",
+        border="#536178", stripe="#2D3645", hover="#39475B", accent="#9CCDFF",
+        accent_hover="#C2E0FF", on_accent="#13253A", selection="#365879", group="#2D3F53",
+        done="#254638", done_group="#2C5742", done_text="#B9F2D2", warning="#503D22",
+        warning_text="#FFE2A3", disabled="#313A48", disabled_text="#AAB8C8", scroll="#596C83",
+    )),
+    "sage": ("Шалфей", Palette(
+        canvas="#EFEEE6", surface="#FFFDF8", text="#26392F", muted="#4E6558",
+        title="#233B30", header="#304A3D", header_text="#FFFDF8", header_muted="#DBE6D9",
+        border="#B8C6BA", stripe="#F1F4EB", hover="#E4EDDE", accent="#3C6754",
+        accent_hover="#2E5242", on_accent="#FFFFFF", selection="#D9EACD", group="#E7EFE0",
+        done="#DDEED8", done_group="#C8E6BE", done_text="#235234", warning="#F7EBC9",
+        warning_text="#5F4416", disabled="#E3E9DF", disabled_text="#526759", scroll="#C5D3C3",
+    )),
+    "pickme": ("Пикми 🎀", Palette(
+        canvas="#F8EAF1", surface="#FFF9FC", text="#472F42", muted="#70546A",
+        title="#502747", header="#582D51", header_text="#FFF9FC", header_muted="#F3D5E6",
+        border="#D7B5CA", stripe="#F9EFF5", hover="#F4DFED", accent="#813565",
+        accent_hover="#6B2853", on_accent="#FFFFFF", selection="#F3D3E5", group="#F7E5F0",
+        done="#DAEEDF", done_group="#C5E5D1", done_text="#30533D", warning="#FFF0D0",
+        warning_text="#68430E", disabled="#F0E2EB", disabled_text="#70546A", scroll="#E3C5D7",
+    )),
+}
+
+
+@dataclass(frozen=True)
+class Appearance:
+    design: str = "modern"
+    scheme: str = "teal"
+
+    @property
+    def modern(self):
+        return self.design == "modern"
+
+    @property
+    def palette(self):
+        return SCHEMES[self.scheme][1]
+
+
+def load_appearance(path: Path) -> Appearance:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return Appearance()
+    if not isinstance(data, dict):
+        return Appearance()
+    design = data.get("design")
+    scheme = data.get("scheme")
+    return Appearance(
+        design if design in ("modern", "classic") else "modern",
+        scheme if isinstance(scheme, str) and scheme in SCHEMES else "teal",
+    )
+
+
+def save_appearance(path: Path, appearance: Appearance):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            json.dump({"design": appearance.design, "scheme": appearance.scheme}, file)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+class Theme:
+    """Apply Tk colors and tree tags in place alongside the shared ttk styles."""
+
+    def __init__(self, root, appearance):
+        self.appearance = appearance
+        self.style = ttk.Style(root)
+        self.style.theme_use("clam")
+        self.widgets = WeakKeyDictionary()
+        self.tags = WeakKeyDictionary()
+        self.apply(appearance)
+
+    def paint(self, widget, **roles):
+        self.widgets.setdefault(widget, {}).update(roles)
+        widget.configure(**self.colors(roles))
+        return widget
+
+    def tag(self, tree, name, **roles):
+        self.tags.setdefault(tree, {})[name] = roles
+        tree.tag_configure(name, **self.colors(roles))
+
+    def colors(self, roles):
+        palette = self.appearance.palette
+        return {option: getattr(palette, role) for option, role in roles.items()}
+
+    def apply(self, appearance):
+        self.appearance = appearance
+        self.configure_styles()
+        for widget, roles in list(self.widgets.items()):
+            if widget.winfo_exists():
+                widget.configure(**self.colors(roles))
+        for tree, tags in list(self.tags.items()):
+            if tree.winfo_exists():
+                for name, roles in tags.items():
+                    tree.tag_configure(name, **self.colors(roles))
+
+    def configure_styles(self):
+        p = self.appearance.palette
+        modern = self.appearance.modern
+        style = self.style
+        style.configure(".", font=("Segoe UI", 10), foreground=p.text, background=p.surface,
+                        darkcolor=p.border, lightcolor=p.border, troughcolor=p.canvas,
+                        bordercolor=p.border, focuscolor=p.accent, selectbackground=p.selection,
+                        selectforeground=p.title)
+        style.configure("TButton", background=p.stripe)
+        self.configure_density()
+        style.map("TButton", background=[("disabled", p.disabled), ("pressed", p.selection), ("active", p.hover)],
+                  foreground=[("disabled", p.disabled_text)])
+        style.configure("Accent.TButton", font=("Segoe UI Semibold", 10), background=p.accent,
+                        foreground=p.on_accent, bordercolor=p.accent, focuscolor=p.on_accent)
+        style.map("Accent.TButton",
+                  background=[("disabled", p.disabled), ("pressed", p.accent_hover), ("active", p.accent_hover)],
+                  foreground=[("disabled", p.disabled_text), ("!disabled", p.on_accent)])
+        style.configure("Header.TButton", padding=(10, 4))
+        style.configure("Warning.TButton", background=p.warning, foreground=p.warning_text,
+                        bordercolor=p.warning, focuscolor=p.warning_text, anchor="w")
+        style.map("Warning.TButton", background=[("active", p.warning)], foreground=[("active", p.warning_text)])
+        style.configure("TEntry", fieldbackground=p.surface, insertcolor=p.text)
+        style.map("TEntry", fieldbackground=[("disabled", p.disabled)],
+                  bordercolor=[("focus", p.accent)])
+        style.configure("Treeview", rowheight=27, borderwidth=0, background=p.surface,
+                        fieldbackground=p.surface, foreground=p.text)
+        style.configure("Treeview.Heading", padding=(7, 5 if modern else 6),
+                        font=("Segoe UI Semibold", 10), background=p.stripe, bordercolor=p.stripe)
+        style.map("Treeview.Heading", background=[("active", p.hover)])
+        style.map("Treeview", background=[("selected", p.selection)],
+                  foreground=[("selected", p.title)])
+        for orient in ("Vertical", "Horizontal"):
+            style.configure(f"{orient}.TScrollbar", background=p.scroll, bordercolor=p.surface,
+                            arrowcolor=p.text)
+            style.map(f"{orient}.TScrollbar", background=[("active", p.hover)])
+        style.configure("TPanedwindow", background=p.canvas)
+        style.configure("TNotebook", background=p.surface, bordercolor=p.border)
+        style.configure("TNotebook.Tab", padding=(10, 3) if modern else (6, 2), background=p.stripe)
+        style.map("TNotebook.Tab", background=[("selected", p.selection), ("active", p.hover)],
+                  foreground=[("selected", p.title)])
+        style.configure("TRadiobutton", background=p.surface, foreground=p.text,
+                        indicatorcolor=p.surface)
+        style.map("TRadiobutton", background=[("active", p.hover)],
+                  indicatorcolor=[("selected", p.accent), ("!selected", p.surface)])
+
+    def configure_density(self, compact_classic=False):
+        compact = self.appearance.modern or compact_classic
+        self.style.configure("TButton", padding=(8, 3) if compact else (12, 8), width=0 if compact else -11)
+        self.style.configure("TEntry", padding=(6, 4) if compact else (7, 7))
+
+
+class AppearanceDialog(simpledialog.Dialog):
+    def __init__(self, parent, theme, apply):
+        self.theme = theme
+        self.save = apply
+        self.design = tk.StringVar(parent, value=theme.appearance.design)
+        self.scheme = tk.StringVar(parent, value=theme.appearance.scheme)
+        super().__init__(parent, "Настройки")
+
+    def body(self, frame):
+        self.theme.paint(self, background="surface")
+        self.theme.paint(frame, background="surface")
+        content = ttk.Frame(frame, padding=(12, 8))
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text="Оформление", font=("Segoe UI Semibold", 16)).pack(anchor="w")
+        ttk.Label(content, text="Дизайн").pack(anchor="w", pady=(12, 4))
+        designs = ttk.Frame(content)
+        designs.pack(fill="x")
+        first = None
+        for value, label in (("modern", "Новый"), ("classic", "Классический")):
+            button = ttk.Radiobutton(designs, text=label, value=value,
+                                     variable=self.design, command=self.preview)
+            button.pack(side="left", padx=(0, 14))
+            if first is None:
+                first = button
+        ttk.Label(content, text="Цветовая схема").pack(anchor="w", pady=(12, 4))
+        choices = ttk.Frame(content)
+        choices.pack(fill="x")
+        for index, (value, (label, _)) in enumerate(SCHEMES.items()):
+            ttk.Radiobutton(choices, text=label, value=value, variable=self.scheme,
+                            command=self.preview).grid(row=index // 2, column=index % 2, sticky="w",
+                                                       padx=(0, 18), pady=2)
+        ttk.Label(content, text="Предпросмотр").pack(anchor="w", pady=(12, 4))
+        self.sample = tk.Frame(content, padx=10, pady=10, highlightthickness=1)
+        self.sample.pack(fill="x")
+        self.sample_button = tk.Label(self.sample, text="Скопировать должников",
+                                      font=("Segoe UI Semibold", 10))
+        self.sample_button.pack(anchor="w")
+        self.sample_row = tk.Label(self.sample, text="1 Б   ·   8 оплат", anchor="w", padx=8, pady=4)
+        self.sample_row.pack(fill="x", pady=(8, 4))
+        self.sample_warning = tk.Label(self.sample, text="Требуется проверка   ·   1 оплата",
+                                       anchor="w", padx=8, pady=4)
+        self.sample_warning.pack(fill="x")
+        self.preview()
+        return first
+
+    def preview(self):
+        palette = SCHEMES[self.scheme.get()][1]
+        modern = self.design.get() == "modern"
+        self.sample.configure(bg=palette.surface, highlightbackground=palette.border)
+        self.sample_button.configure(bg=palette.accent if modern else palette.stripe,
+                                     fg=palette.on_accent if modern else palette.text,
+                                     padx=9 if modern else 12, pady=5 if modern else 8)
+        self.sample_row.configure(bg=palette.selection, fg=palette.title)
+        self.sample_warning.configure(bg=palette.warning, fg=palette.warning_text)
+
+    def buttonbox(self):
+        bar = ttk.Frame(self, padding=(16, 0, 16, 12))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Отмена", command=self.cancel).pack(side="right")
+        ttk.Button(bar, text="Применить", style="Accent.TButton", command=self.ok).pack(side="right", padx=(0, 8))
+        self.bind("<Escape>", self.cancel)
+
+    def validate(self):
+        try:
+            self.save(Appearance(self.design.get(), self.scheme.get()))
+        except OSError:
+            messagebox.showerror("Настройки", "Не удалось сохранить оформление. Проверьте доступ к папке профиля.",
+                                 parent=self)
+            return False
+        return True
