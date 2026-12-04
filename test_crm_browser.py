@@ -127,7 +127,7 @@ class BrowserCrmTest(unittest.TestCase):
             context,
         ]
 
-        with patch("crm_browser.sync_playwright") as playwright:
+        with patch("crm_browser.sync_playwright") as playwright, patch("crm_browser.registered_browser", return_value=None):
             playwright.return_value.start.return_value = driver
             crm.open(dashboard=False)
             self.assertIs(crm.page, page)
@@ -139,6 +139,46 @@ class BrowserCrmTest(unittest.TestCase):
             [Path(call.args[0]).name for call in launch.call_args_list],
             ["msedge", "chrome", "msedge-recovery", "msedge-recovery"],
         )
+
+    def test_browser_uses_registered_chrome_when_channel_is_missing(self):
+        crm = BrowserCrm(Path("profiles"))
+        executable = Path("browser/chrome.exe")
+        crm.driver = Mock()
+        launch = crm.driver.chromium.launch_persistent_context
+        launch.side_effect = [BrowserError("Chromium distribution 'chrome' is not found"), Mock()]
+        with patch("crm_browser.registered_browser", return_value=executable) as registered:
+            crm.start_browser_context("chrome", crm.profile / "chrome", None)
+        registered.assert_called_once_with("chrome")
+        self.assertEqual(launch.call_args.kwargs["executable_path"], executable)
+        self.assertEqual(Path(launch.call_args.args[0]).name, "chrome")
+
+    def test_browser_installs_fallback_when_edge_closes_and_chrome_is_missing(self):
+        crm = BrowserCrm(Path("profiles"))
+        driver = Mock()
+        context = Mock()
+        context.pages = [Mock(url="about:blank")]
+        launch = driver.chromium.launch_persistent_context
+        launch.side_effect = [
+            BrowserError("Target page, context or browser has been closed"),
+            BrowserError("Chromium distribution 'chrome' is not found"),
+            BrowserError("Target page, context or browser has been closed"),
+            context,
+        ]
+        driver.chromium.executable_path = "missing-chromium.exe"
+        with (
+            patch("crm_browser.sync_playwright") as playwright,
+            patch("crm_browser.registered_browser", return_value=None),
+            patch("crm_browser.Path.is_file", side_effect=[False, True]),
+            patch.object(crm, "install_fallback_browser") as install,
+        ):
+            playwright.return_value.start.return_value = driver
+            crm.open(dashboard=False)
+            self.assertIs(crm.context, context)
+            crm.close()
+
+        install.assert_called_once_with(None)
+        self.assertTrue(launch.call_args.kwargs["chromium_sandbox"])
+        self.assertEqual(Path(launch.call_args.args[0]).name, "chromium")
 
     def test_exact_school_class_tag_and_pipeline(self):
         crm = FixtureCrm([self.target, lead(2, "НГ 2б 1101-сп1"), lead(3, "НГ 1б 11011-сп1"),

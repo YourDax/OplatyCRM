@@ -8,11 +8,16 @@ $previousPythonPath = $env:PYTHONPATH
 Push-Location $PSScriptRoot
 try {
     $env:PYTHONPATH = Join-Path $PSScriptRoot ".build\crm-packages"
+    $requirementsHash = (Get-FileHash requirements.txt).Hash
+    $dependencyStamp = Join-Path $env:PYTHONPATH "requirements.sha256"
     if (-not (Test-Path (Join-Path $env:PYTHONPATH "PyInstaller\__main__.py")) -or
         -not (Test-Path (Join-Path $env:PYTHONPATH "playwright\driver\node.exe")) -or
-        -not (Test-Path (Join-Path $env:PYTHONPATH "PySide6\QtWidgets.pyd"))) {
-        & $Python -m pip install --target $env:PYTHONPATH -r requirements.txt PyInstaller==6.19.0
+        -not (Test-Path (Join-Path $env:PYTHONPATH "PySide6\QtWidgets.pyd")) -or
+        -not (Test-Path $dependencyStamp) -or
+        (Get-Content $dependencyStamp -Raw).Trim() -ne $requirementsHash) {
+        & $Python -m pip install --upgrade --target $env:PYTHONPATH -r requirements.txt PyInstaller==6.19.0
         if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
+        Set-Content -Path $dependencyStamp -Value $requirementsHash
     }
 
     $versionFile = Join-Path $PSScriptRoot "VERSION"

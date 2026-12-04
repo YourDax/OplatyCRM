@@ -135,6 +135,7 @@ class Preview(QMainWindow, QtEditing):
     imported = Signal(object)
     crm_finished = Signal(object)
     crm_action_finished = Signal(object)
+    crm_startup_status = Signal(str)
     update_notice = Signal(str)
     entry_role = Qt.ItemDataRole.UserRole + 1
 
@@ -154,7 +155,7 @@ class Preview(QMainWindow, QtEditing):
         profile = local / ("Oplati" if self.release_build() else "OplatiQtPreview")
         self.crm_dir = local / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
         browser_profile = self.crm_dir / "browser-profile" if self.release_build() else profile / "browser-profile"
-        self.browser = BrowserCrm(browser_profile)
+        self.browser = BrowserCrm(browser_profile, startup_status=self.crm_startup_status.emit)
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
         self.crm_refresh = None
         self.crm_refresh_scope = None
@@ -165,6 +166,7 @@ class Preview(QMainWindow, QtEditing):
         self.opening_deal = None
         self.crm_finished.connect(self.finish_crm, Qt.ConnectionType.QueuedConnection)
         self.crm_action_finished.connect(self.finish_crm_action, Qt.ConnectionType.QueuedConnection)
+        self.crm_startup_status.connect(self.show_crm_startup_status, Qt.ConnectionType.QueuedConnection)
         self.snapshot = None
         self.crm_excluded = frozenset()
         self.comparison = None
@@ -801,6 +803,10 @@ class Preview(QMainWindow, QtEditing):
         self.crm_label.setText(text)
         self.crm_label.setToolTip(text)
 
+    def show_crm_startup_status(self, text):
+        if self.crm_refresh is not None and not self.crm_refresh.is_set():
+            self.set_crm_status(text)
+
     def report_for_crm(self, excluded):
         schools = []
         for school in self.report.schools:
@@ -834,9 +840,10 @@ class Preview(QMainWindow, QtEditing):
         def load():
             if cancel.is_set():
                 raise CrmRefreshCancelled()
-            self.browser.open(keep_view=bool(report and report.count))
+            self.browser.open(keep_view=bool(report and report.count), startup_cancel=cancel)
             if report is None or not report.count:
                 return None
+            self.crm_startup_status.emit("Обновляем карточки amoCRM… Вы можете продолжать сверку.")
             with self.browser.background_search(cancel, self.service_deal_request):
                 snapshot = self.browser.search(report, mappings, aliases, cached_deals=cached, refresh=full_search)
             if cancel.is_set():

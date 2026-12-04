@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
+from time import monotonic
 from urllib.parse import urlencode, urlsplit
 
+from playwright._impl._driver import compute_driver_executable
 from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, expect, sync_playwright
 
 from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_blocks
@@ -149,10 +153,33 @@ def card_id(value: str, origin: str = AMO_URL) -> str:
     return ""
 
 
+def registered_browser(channel):
+    if sys.platform != "win32":
+        return None
+
+    import winreg
+
+    filename = {"msedge": "msedge.exe", "chrome": "chrome.exe"}[channel]
+    key_path = rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{filename}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, key_path, access=winreg.KEY_READ | view) as key:
+                    value, kind = winreg.QueryValueEx(key, "")
+                if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                    continue
+                path = Path(winreg.ExpandEnvironmentStrings(value.strip().strip('"')))
+                if path.is_absolute() and path.name.casefold() == filename and path.is_file():
+                    return path
+            except OSError:
+                continue
+    return None
+
+
 class BrowserCrm:
     """Keep Playwright and its persistent profile on one worker thread."""
 
-    def __init__(self, profile: Path, origin: str = AMO_URL):
+    def __init__(self, profile: Path, origin: str = AMO_URL, *, startup_status=None):
         self.profile = profile
         self.origin = origin
         self.stop = Event()
@@ -165,6 +192,7 @@ class BrowserCrm:
         self._scan_cancel = self._scan_checkpoint = None
         self._opened_view = None
         self._browser_profile = None
+        self.startup_status = startup_status
 
     def close(self):
         try:
@@ -238,7 +266,7 @@ class BrowserCrm:
         self._opened_view = page, id_
         return page
 
-    def open(self, *, dashboard=True, keep_view=False):
+    def open(self, *, dashboard=True, keep_view=False, startup_cancel=None):
         self.check_stop()
         if self.context is not None and (self.page is None or self.page.is_closed()):
             try:
@@ -247,7 +275,7 @@ class BrowserCrm:
                 self.close()
         if self.page is None or self.page.is_closed():
             self.close()
-            self.launch_browser()
+            self.launch_browser(startup_cancel)
         if not dashboard or (keep_view and self.page.url.startswith(self.origin + "/")):
             return
         try:
@@ -257,11 +285,13 @@ class BrowserCrm:
                 raise
             # amoCRM serves the sign-in form along with an unauthorized status.
 
-    def launch_browser(self):
+    def launch_browser(self, cancel=None):
         channels = {"msedge": "Edge", "chrome": "Chrome"}
         profiles = [(channel, self.profile / channel) for channel in channels]
         profiles.extend((channel, self.profile / f"{channel}-recovery") for channel in channels)
-        if self._browser_profile is not None:
+        channels["chromium"] = "резервный браузер"
+        profiles.append(("chromium", self.profile / "chromium"))
+        if self._browser_profile in profiles:
             profiles.remove(self._browser_profile)
             profiles.insert(0, self._browser_profile)
 
@@ -275,14 +305,14 @@ class BrowserCrm:
         try:
             for channel, profile in profiles:
                 self.check_stop()
+                if cancel is not None and cancel.is_set():
+                    raise CrmRefreshCancelled()
                 if channel in missing:
                     continue
                 try:
-                    self.context = self.driver.chromium.launch_persistent_context(
-                        str(profile), channel=channel, headless=False, no_viewport=True, timeout=10000,
-                    )
+                    self.context = self.start_browser_context(channel, profile, cancel)
                     self.use_existing_page()
-                except BrowserError as error:
+                except (BrowserError, OSError, subprocess.SubprocessError) as error:
                     if self.context is not None:
                         try:
                             self.context.close()
@@ -290,14 +320,14 @@ class BrowserCrm:
                             pass
                         self.context = self.page = None
                     message = str(error).casefold()
-                    if "executable doesn't exist" in message or (
-                        "distribution" in message and "is not found" in message
-                    ):
+                    if channel == "chromium" and isinstance(error, subprocess.SubprocessError):
+                        failures[channel] = "не удалось скачать"
+                    elif self.browser_missing(error):
                         missing.add(channel)
                         failures[channel] = "не найден"
                     elif isinstance(error, BrowserTimeout):
                         failures[channel] = "превышено время запуска"
-                    elif "access is denied" in message or "permission denied" in message:
+                    elif isinstance(error, PermissionError) or "access is denied" in message or "permission denied" in message:
                         failures[channel] = "нет доступа"
                     else:
                         failures[channel] = "закрылся или не ответил при запуске"
@@ -310,6 +340,55 @@ class BrowserCrm:
         except Exception:
             self.close()
             raise
+
+    def start_browser_context(self, channel, profile, cancel):
+        launch = self.driver.chromium.launch_persistent_context
+        options = dict(headless=False, no_viewport=True, timeout=15000)
+        if channel == "chromium":
+            executable = Path(self.driver.chromium.executable_path)
+            if not executable.is_file():
+                self.install_fallback_browser(cancel)
+                if not executable.is_file():
+                    raise BrowserError("Executable doesn't exist after installation")
+            return launch(str(profile), chromium_sandbox=True, **options)
+        try:
+            return launch(str(profile), channel=channel, **options)
+        except BrowserError as error:
+            if not self.browser_missing(error):
+                raise
+            executable = registered_browser(channel)
+            if executable is None:
+                raise
+            return launch(str(profile), channel=channel, executable_path=executable, **options)
+
+    def install_fallback_browser(self, cancel):
+        if self.startup_status is not None:
+            self.startup_status("Скачиваем резервный браузер для amoCRM…")
+        command = [*compute_driver_executable(), "install", "--no-shell", "chromium"]
+        deadline = monotonic() + 180
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as installer:
+            try:
+                while True:
+                    self.check_stop()
+                    if cancel is not None and cancel.is_set():
+                        raise CrmRefreshCancelled()
+                    try:
+                        status = installer.wait(timeout=min(0.25, max(0, deadline - monotonic())))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if monotonic() >= deadline:
+                            raise
+                if status:
+                    raise subprocess.CalledProcessError(status, command)
+            finally:
+                if installer.poll() is None:
+                    installer.kill()
+
+    @staticmethod
+    def browser_missing(error):
+        message = str(error).casefold()
+        return "executable doesn't exist" in message or ("distribution" in message and "is not found" in message)
 
     def use_existing_page(self):
         pages = self.context.pages
