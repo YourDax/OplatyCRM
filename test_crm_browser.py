@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 from threading import Event
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error as BrowserError, sync_playwright
@@ -111,6 +111,34 @@ class BrowserCrmTest(unittest.TestCase):
             if "Executable doesn't exist" in str(error) or "distribution" in str(error):
                 self.skipTest("Microsoft Edge is required for the browser fixture")
             raise
+
+    def test_browser_recovers_with_separate_profile_and_reuses_it(self):
+        crm = BrowserCrm(Path("profiles"))
+        driver = Mock()
+        context = Mock()
+        page = Mock(url="about:blank")
+        page.is_closed.return_value = False
+        context.pages = [page]
+        launch = driver.chromium.launch_persistent_context
+        launch.side_effect = [
+            BrowserError("profile is already in use"),
+            BrowserError("Chromium distribution 'chrome' is not found"),
+            context,
+            context,
+        ]
+
+        with patch("crm_browser.sync_playwright") as playwright:
+            playwright.return_value.start.return_value = driver
+            crm.open(dashboard=False)
+            self.assertIs(crm.page, page)
+            crm.close()
+            crm.open(dashboard=False)
+            crm.close()
+
+        self.assertEqual(
+            [Path(call.args[0]).name for call in launch.call_args_list],
+            ["msedge", "chrome", "msedge-recovery", "msedge-recovery"],
+        )
 
     def test_exact_school_class_tag_and_pipeline(self):
         crm = FixtureCrm([self.target, lead(2, "НГ 2б 1101-сп1"), lead(3, "НГ 1б 11011-сп1"),

@@ -63,9 +63,9 @@ class PaymentTests(unittest.TestCase):
         for amount in (0, -645, 1300, 1400, 1500, 1600, 1290.5):
             self.assertFalse(eligible(Decimal(str(amount)), mode), amount)
         data = read_payments(self.source([
-            *(payment_row(str(amount), price=amount) for amount in sorted(amounts)),
+            *(payment_row(str(amount), price=amount, products="") for amount in sorted(amounts)),
             payment_row("ny", price=1400),
-            payment_row("both", price=64500),
+            payment_row("both", price=64500, products=""),
             payment_row("conflict", price=700),
             payment_row("conflict", price=695),
             payment_row(None, price=1390),
@@ -87,6 +87,24 @@ class PaymentTests(unittest.TestCase):
                 self.assertEqual(len(cells), report.count)
                 for cell in cells:
                     self.assertEqual(cell.fill.fgColor.rgb == f"00{AMBER}", cell.value not in report.mode.tariffs)
+
+    def test_price_per_position_separates_overlapping_group_totals(self):
+        data = read_payments(self.source([
+            payment_row("ny-single", price=1500, products="Photo - 1x1500 = 1500"),
+            payment_row("vignette", price=32250, products="Photo - 25 x 1 290 = 32250"),
+            payment_row("ny-group", price=32250, products="Photo - 21,5 x 1500 = 32250"),
+            payment_row("unknown", price=32250, products=""),
+            payment_row("partially-paid", price=32250, products="Photo - 50x1290 = 64500"),
+            payment_row("half-vignette", price=645, products="Photo - 0,5x1290 = 645"),
+            payment_row("half-ny", price=750, products="Photo - 1x1500 = 1500"),
+        ]))
+        def ids(report):
+            return {p.order_id for school in report.schools for group in school.classes for p in group.payments}
+
+        self.assertEqual(ids(data.report(DAY)), {"ny-single", "ny-group", "unknown", "half-ny"})
+        self.assertEqual(ids(data.report(DAY, PaymentMode.VIGNETTES)), {"vignette", "unknown", "partially-paid", "half-vignette"})
+        self.assertIn("vignette", ids(data.report(DAY, other_tariffs=(1390,))))
+        self.assertNotIn("ny-group", ids(data.report(DAY, PaymentMode.VIGNETTES, other_tariffs=(1500,))))
 
     def test_vignettes_in_payment_date_export_without_order_metadata(self):
         headers = ("Name", "Сумма заказа", "класс", "Класс_буква", "школа", "Дата оплаты")

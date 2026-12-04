@@ -20,7 +20,10 @@ REQUIRED = (
     "price", "currency", "payment status", "sent",
 )
 PAYMENT_EXPORT_COLUMNS = (*REQUIRED[:4], "сумма заказа", "дата оплаты")
-PRODUCT_LINE = re.compile(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xх×]\s*\d+(?:[.,]\d+)?\s*=", re.IGNORECASE)
+PRODUCT_LINE = re.compile(
+    r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xх×]\s*\d+(?: \d{3})*(?:[.,]\d+)?\s*=",
+    re.IGNORECASE,
+)
 
 
 class ImportErrorXlsx(ValueError):
@@ -102,9 +105,22 @@ class SourceRow:
     signature: tuple
     error: str = ""
     amount: Decimal | None = None
+    quantity: int | Decimal | None = None
 
-    def belongs_to(self, mode: PaymentMode, *, tariffs=None) -> bool:
-        return self.amount is None or eligible(self.amount, mode, tariffs=tariffs)
+    def belongs_to(self, mode: PaymentMode, *, tariffs=None, other_tariffs=None) -> bool:
+        if self.amount is None:
+            return True
+        tariffs = mode.tariffs if tariffs is None else tariffs
+        if not eligible(self.amount, mode, tariffs=tariffs):
+            return False
+        if not self.quantity:
+            return True
+        other_mode = PaymentMode.VIGNETTES if mode is PaymentMode.NEW_YEAR else PaymentMode.NEW_YEAR
+        other_tariffs = other_mode.tariffs if other_tariffs is None else other_tariffs
+        allowed_prices = {price for tariff in tariffs for price in (tariff, tariff // 2)}
+        other_prices = {price for tariff in other_tariffs for price in (tariff, tariff // 2)}
+        unit_price = self.amount / self.quantity
+        return unit_price in allowed_prices or unit_price not in other_prices
 
 
 @dataclass(frozen=True)
@@ -167,12 +183,16 @@ class PaymentFile:
     orders: dict[str, list[SourceRow]]
     dated_review: tuple[tuple[date | None, Review], ...]
 
-    def report(self, day: date, mode: PaymentMode = PaymentMode.NEW_YEAR, *, tariffs=None) -> DailyReport:
+    def report(self, day: date, mode: PaymentMode = PaymentMode.NEW_YEAR, *,
+               tariffs=None, other_tariffs=None) -> DailyReport:
         groups = defaultdict(lambda: defaultdict(list))
         review = [issue for row_day, issue in self.dated_review
                   if row_day in (None, day) and (issue.amount is None or eligible(issue.amount, mode, tariffs=tariffs))]
         for rows in self.orders.values():
-            selected = [row for row in rows if row.day == day and (row.payment or row.error) and row.belongs_to(mode, tariffs=tariffs)]
+            selected = [
+                row for row in rows if row.day == day and (row.payment or row.error)
+                and row.belongs_to(mode, tariffs=tariffs, other_tariffs=other_tariffs)
+            ]
             if not selected:
                 continue
             row = selected[0]
@@ -277,6 +297,11 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
 
     error = ""
     payment = None
+    quantities = PRODUCT_LINE.findall(products)
+    quantity = None
+    if quantities:
+        total = sum(parse_amount(value) for value in quantities)
+        quantity = int(total) if total == total.to_integral_value() else total
     if status in ("paid", "") and currency in ("rub", ""):
         if amount is None:
             error = "Не удалось прочитать сумму price"
@@ -290,11 +315,6 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
             if missing:
                 error = "Не заполнены поля: " + ", ".join(missing)
             else:
-                quantities = PRODUCT_LINE.findall(products)
-                quantity = None
-                if quantities:
-                    total = sum(Decimal(value.replace(",", ".")) for value in quantities)
-                    quantity = int(total) if total == total.to_integral_value() else total
                 payment = Payment(school, grade, letter, name, int(amount), quantity, order_id,
                                   payment_date_export=payment_date_export)
 
@@ -302,6 +322,6 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
         day, status, currency, amount, key(school), key(grade), key(letter), key(name), key(products),
     )
     if order_id:
-        orders[order_id].append(SourceRow(sheet, index, order_id, day, payment, signature, error, amount))
+        orders[order_id].append(SourceRow(sheet, index, order_id, day, payment, signature, error, amount, quantity))
     elif error:
         review.append((day, Review(sheet, index, order_id, error, amount)))

@@ -715,10 +715,10 @@ class Preview(QMainWindow, QtEditing):
             except OSError as error:
                 QMessageBox.warning(dialog, "Тарифы", str(error))
                 return
-            active_changed = updated[self.current_mode] != self.tariff_settings[self.current_mode]
+            tariffs_changed = updated != self.tariff_settings
             self.rebase_payment_edits(updated)
             self.tariff_settings = updated
-            if active_changed:
+            if tariffs_changed:
                 self.refresh(preserve_crm=True)
                 if self.browser_connected and self.crm_button.isEnabled() and self.source is not None:
                     self.connect_crm(manual=False)
@@ -735,27 +735,28 @@ class Preview(QMainWindow, QtEditing):
         reset.clicked.connect(use_defaults)
         dialog.exec()
 
+    def source_report(self, day, mode, settings):
+        other_mode = PaymentMode.VIGNETTES if mode is PaymentMode.NEW_YEAR else PaymentMode.NEW_YEAR
+        return self.source.report(day, mode, tariffs=settings[mode], other_tariffs=settings[other_mode])
+
     def rebase_payment_edits(self, updated):
         if self.source is None:
             return
         reports = {}
 
-        def base_groups(mode, day, tariffs):
-            key = mode, day, tariffs
+        def base_groups(mode, day, settings):
+            key = mode, day, tuple(settings[item] for item in PaymentMode)
             if key not in reports:
-                report = self.source.report(day, mode, tariffs=tariffs)
+                report = self.source_report(day, mode, settings)
                 reports[key] = {(school.name, group.label): group.payments
                                 for school in report.schools for group in school.classes}
             return reports[key]
 
         for key, edited in tuple(self.payment_edits.items()):
             mode, day, school, label = key
-            before, after = self.tariff_settings[mode], updated[mode]
-            if before == after:
-                continue
             group_key = school, label
-            old = base_groups(mode, day, before).get(group_key, ())
-            new = base_groups(mode, day, after).get(group_key, ())
+            old = base_groups(mode, day, self.tariff_settings).get(group_key, ())
+            new = base_groups(mode, day, updated).get(group_key, ())
             old_rows = {row.order_id: row for row in old}
             edited_rows = {row.order_id: row for row in edited}
             rebased = tuple(edited_rows.get(row.order_id, row) for row in new
@@ -789,7 +790,8 @@ class Preview(QMainWindow, QtEditing):
                 QMessageBox.warning(self, "Не удалось открыть отчёт", str(error))
 
     def crm_scope(self):
-        return id(self.source), self.current_mode, self.date.date().toPython(), self.report.tariffs
+        tariffs = tuple(self.tariff_settings[mode] for mode in PaymentMode)
+        return id(self.source), self.current_mode, self.date.date().toPython(), tariffs
 
     def set_crm_status(self, text):
         self.crm_label.setText(text)
@@ -1396,7 +1398,7 @@ class Preview(QMainWindow, QtEditing):
             button.setChecked(item is mode)
         self.setWindowTitle(f"Оплаты по школам — {mode.label} — {updater.VERSION}")
         if self.source is not None:
-            report = self.source.report(day, mode, tariffs=self.tariff_settings[mode])
+            report = self.source_report(day, mode, self.tariff_settings)
         else:
             tariffs = self.tariff_settings[mode]
             report = demo_report(day, mode, tariffs) if self.demo_enabled else DailyReport(day, (), (), mode, tariffs)

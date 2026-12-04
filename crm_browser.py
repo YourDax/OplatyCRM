@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event
 from urllib.parse import urlencode, urlsplit
 
-from playwright.sync_api import Error as BrowserError, expect, sync_playwright
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, expect, sync_playwright
 
 from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_blocks
 from payment_mode import PaymentMode
@@ -164,6 +164,7 @@ class BrowserCrm:
         self._scan_page = self._view_page = None
         self._scan_cancel = self._scan_checkpoint = None
         self._opened_view = None
+        self._browser_profile = None
 
     def close(self):
         try:
@@ -246,20 +247,7 @@ class BrowserCrm:
                 self.close()
         if self.page is None or self.page.is_closed():
             self.close()
-            self.driver = sync_playwright().start()
-            for channel in ("msedge", "chrome"):
-                try:
-                    self.context = self.driver.chromium.launch_persistent_context(
-                        str(self.profile / channel), channel=channel, headless=False,
-                        no_viewport=True, timeout=10000,
-                    )
-                except BrowserError:
-                    continue
-                break
-            if self.context is None:
-                self.close()
-                raise CrmError("Не удалось открыть Edge или Chrome. Закройте другое окно «Оплати» или проверьте установку браузера.")
-            self.use_existing_page()
+            self.launch_browser()
         if not dashboard or (keep_view and self.page.url.startswith(self.origin + "/")):
             return
         try:
@@ -268,6 +256,60 @@ class BrowserCrm:
             if error.status not in (401, 403):
                 raise
             # amoCRM serves the sign-in form along with an unauthorized status.
+
+    def launch_browser(self):
+        channels = {"msedge": "Edge", "chrome": "Chrome"}
+        profiles = [(channel, self.profile / channel) for channel in channels]
+        profiles.extend((channel, self.profile / f"{channel}-recovery") for channel in channels)
+        if self._browser_profile is not None:
+            profiles.remove(self._browser_profile)
+            profiles.insert(0, self._browser_profile)
+
+        try:
+            self.driver = sync_playwright().start()
+        except (BrowserError, OSError) as error:
+            raise CrmError("Не удалось запустить компонент браузера «Оплати». Переустановите приложение.") from error
+
+        missing = set()
+        failures = {}
+        try:
+            for channel, profile in profiles:
+                self.check_stop()
+                if channel in missing:
+                    continue
+                try:
+                    self.context = self.driver.chromium.launch_persistent_context(
+                        str(profile), channel=channel, headless=False, no_viewport=True, timeout=10000,
+                    )
+                    self.use_existing_page()
+                except BrowserError as error:
+                    if self.context is not None:
+                        try:
+                            self.context.close()
+                        except BrowserError:
+                            pass
+                        self.context = self.page = None
+                    message = str(error).casefold()
+                    if "executable doesn't exist" in message or (
+                        "distribution" in message and "is not found" in message
+                    ):
+                        missing.add(channel)
+                        failures[channel] = "не найден"
+                    elif isinstance(error, BrowserTimeout):
+                        failures[channel] = "превышено время запуска"
+                    elif "access is denied" in message or "permission denied" in message:
+                        failures[channel] = "нет доступа"
+                    else:
+                        failures[channel] = "закрылся или не ответил при запуске"
+                    continue
+                self._browser_profile = channel, profile
+                return
+
+            details = ", ".join(f"{name} — {failures[channel]}" for channel, name in channels.items())
+            raise CrmError(f"Не удалось открыть браузер ({details}).")
+        except Exception:
+            self.close()
+            raise
 
     def use_existing_page(self):
         pages = self.context.pages
