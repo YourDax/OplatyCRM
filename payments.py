@@ -56,13 +56,18 @@ def parse_amount(value: object) -> Decimal:
     raise ValueError("Некорректная сумма")
 
 
-def eligible(amount: Decimal, mode: PaymentMode = PaymentMode.NEW_YEAR) -> bool:
-    if not amount.is_finite() or amount <= 0 or amount != amount.to_integral_value():
+def positive_whole_amount(amount: Decimal) -> bool:
+    return amount.is_finite() and amount > 0 and amount == amount.to_integral_value()
+
+
+def eligible(amount: Decimal, mode: PaymentMode = PaymentMode.NEW_YEAR, *, tariffs=None) -> bool:
+    if not positive_whole_amount(amount):
         return False
     rubles = int(amount)
+    tariffs = mode.tariffs if tariffs is None else tariffs
     if mode is PaymentMode.VIGNETTES:
-        return any(rubles % (tariff // 2) == 0 for tariff in mode.tariffs)
-    return any(rubles == tariff // 2 or rubles % tariff == 0 for tariff in mode.tariffs)
+        return any(rubles % (tariff // 2) == 0 for tariff in tariffs)
+    return any(rubles == tariff // 2 or rubles % tariff == 0 for tariff in tariffs)
 
 
 @dataclass(frozen=True)
@@ -76,10 +81,13 @@ class Payment:
     order_id: str
     payment_date_export: bool = False
 
-    def is_single_tariff(self, mode: PaymentMode = PaymentMode.NEW_YEAR) -> bool:
-        return self.amount in mode.tariffs and (
+    def is_single_tariff(self, mode: PaymentMode = PaymentMode.NEW_YEAR, *, tariffs=None) -> bool:
+        return self.amount in (mode.tariffs if tariffs is None else tariffs) and (
             self.quantity == 1 or (self.quantity is None and self.payment_date_export)
         )
+
+    def needs_tariff_review(self, tariffs: tuple[int, ...]) -> bool:
+        return self.amount not in tariffs or (self.quantity or 0) > 1
 
     @property
     def surname(self) -> str:
@@ -97,8 +105,8 @@ class SourceRow:
     error: str = ""
     amount: Decimal | None = None
 
-    def belongs_to(self, mode: PaymentMode) -> bool:
-        return self.amount is None or eligible(self.amount, mode)
+    def belongs_to(self, mode: PaymentMode, *, tariffs=None) -> bool:
+        return self.amount is None or eligible(self.amount, mode, tariffs=tariffs)
 
 
 @dataclass(frozen=True)
@@ -141,6 +149,12 @@ class DailyReport:
     review: tuple[Review, ...]
     mode: PaymentMode = PaymentMode.NEW_YEAR
 
+    configured_tariffs: tuple[int, ...] | None = None
+
+    @property
+    def tariffs(self):
+        return self.mode.tariffs if self.configured_tariffs is None else self.configured_tariffs
+
     @property
     def count(self) -> int:
         return sum(school.count for school in self.schools)
@@ -155,12 +169,12 @@ class PaymentFile:
     orders: dict[str, list[SourceRow]]
     dated_review: tuple[tuple[date | None, Review], ...]
 
-    def report(self, day: date, mode: PaymentMode = PaymentMode.NEW_YEAR) -> DailyReport:
+    def report(self, day: date, mode: PaymentMode = PaymentMode.NEW_YEAR, *, tariffs=None) -> DailyReport:
         groups = defaultdict(lambda: defaultdict(list))
         review = [issue for row_day, issue in self.dated_review
-                  if row_day in (None, day) and (issue.amount is None or eligible(issue.amount, mode))]
+                  if row_day in (None, day) and (issue.amount is None or eligible(issue.amount, mode, tariffs=tariffs))]
         for rows in self.orders.values():
-            selected = [row for row in rows if row.day == day and (row.payment or row.error) and row.belongs_to(mode)]
+            selected = [row for row in rows if row.day == day and (row.payment or row.error) and row.belongs_to(mode, tariffs=tariffs)]
             if not selected:
                 continue
             row = selected[0]
@@ -187,7 +201,7 @@ class PaymentFile:
                 ordered = sorted(entries, key=lambda p: (key(p.surname), key(p.name), p.order_id))
                 class_groups.append(ClassPayments(label, tuple(ordered)))
             schools.append(SchoolPayments(name, tuple(class_groups)))
-        return DailyReport(day, tuple(schools), tuple(sorted(review, key=lambda r: (r.sheet, r.row))), mode)
+        return DailyReport(day, tuple(schools), tuple(sorted(review, key=lambda r: (r.sheet, r.row))), mode, tariffs)
 
 
 def natural_key(text: str) -> tuple:
@@ -268,7 +282,7 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
     if status in ("paid", "") and currency in ("rub", ""):
         if amount is None:
             error = "Не удалось прочитать сумму price"
-        elif any(eligible(amount, mode) for mode in PaymentMode):
+        elif positive_whole_amount(amount):
             missing = [
                 label for label, value in (
                     ("школа", school), ("класс", grade or letter), ("Name", name),

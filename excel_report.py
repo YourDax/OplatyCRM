@@ -89,7 +89,8 @@ def school_title(name: str, used_names: set[str]) -> str:
     return title
 
 
-def write_school(sheet: Worksheet, school: SchoolPayments, day: str, mode: PaymentMode) -> None:
+def write_school(sheet: Worksheet, school: SchoolPayments, day: str, mode: PaymentMode, *, tariffs=None) -> None:
+    tariffs = mode.tariffs if tariffs is None else tariffs
     configure(sheet, (43, 19, 26), "A5", TEAL)
     band(sheet, 1, school.name, 3, size=17, height=38)
     band(sheet, 2, f"Оплаты за {day}", 3, fill=STRIPE, color=MUTED, size=11)
@@ -105,7 +106,7 @@ def write_school(sheet: Worksheet, school: SchoolPayments, day: str, mode: Payme
         first = row
         for payment in group.payments:
             fill = STRIPE if (row - first) % 2 == 0 else WHITE
-            if payment.amount not in mode.tariffs:
+            if payment.needs_tariff_review(tariffs):
                 fill = AMBER
             name_cell = write_cell(sheet, row, 1, payment.surname, fill=fill)
             name_cell.comment = Comment(payment.name, "Имя в выгрузке")
@@ -136,7 +137,8 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
     configure(summary, (58, 18, 19, 23), "A6", NAVY)
     band(summary, 1, f"Оплаты по школам · {report.mode.label}", 4, size=18, height=39)
     band(summary, 2, day, 4, fill=STRIPE, color=MUTED, size=12)
-    band(summary, 3, f"Тарифы {report.mode.tariff_label} · {report.mode.amount_rule}",
+    tariff_label = ", ".join(map(str, report.tariffs))
+    band(summary, 3, f"Тарифы {tariff_label} ₽ · {report.mode.amount_rule}",
          4, fill=WHITE, color=MUTED, size=10, height=23)
     headers(summary, 5, ("Школа", "Классов и групп", "Оплат", "Сумма, ₽"))
     used_names = {"сводка", "проверить", "сверка с должниками", "проверить сделки", "history"}
@@ -144,7 +146,7 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
     for school in report.schools:
         title = school_title(school.name, used_names)
         target = quote_sheetname(title)
-        write_school(workbook.create_sheet(title), school, day, report.mode)
+        write_school(workbook.create_sheet(title), school, day, report.mode, tariffs=report.tariffs)
         fill = STRIPE if row % 2 == 0 else WHITE
         link(write_cell(summary, row, 1, school.name, fill=fill), f"{target}!A1", "Открыть списки")
         write_cell(summary, row, 2, len(school.classes), fill=fill)
@@ -176,13 +178,14 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
         link(write_cell(summary, row + 2, 1, f"Строк для проверки: {len(report.review)}", fill=AMBER),
              "'Проверить'!A1", "Открыть строки для проверки")
     if comparison is not None:
-        write_reconciliation(workbook, comparison, day, report.mode)
+        write_reconciliation(workbook, comparison, day, report.mode, tariffs=report.tariffs)
         link(write_cell(summary, row + 4, 1, "Открыть сверку с должниками", fill=PALE, bold=True),
              "'Сверка с должниками'!A1", "Открыть сверку с должниками")
     return workbook
 
 
-def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str, mode: PaymentMode) -> None:
+def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str, mode: PaymentMode, *, tariffs=None) -> None:
+    tariffs = mode.tariffs if tariffs is None else tariffs
     sheet = workbook.create_sheet("Сверка с должниками")
     widths = (38, 17, 29, 17, 13, 16, 20, 29, 33, 48)
     configure(sheet, widths[:4], "C6", TEAL)
@@ -206,7 +209,7 @@ def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: st
             fill = STRIPE if row % 2 == 0 else WHITE
             if column == 9:
                 fill = PALE if item.status in CONFIRMED_MATCHES else AMBER
-            elif column == 4 and payment.amount not in mode.tariffs:
+            elif column == 4 and payment.needs_tariff_review(tariffs):
                 fill = AMBER
             cell = write_cell(sheet, row, column, value, fill=fill)
             if column == 4:

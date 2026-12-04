@@ -1,5 +1,6 @@
 """Standalone Qt preview of the Oplati payment browser."""
 import os
+import re
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -10,12 +11,12 @@ from queue import Empty, SimpleQueue
 from threading import Thread
 
 from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, Qt, QTimer, Signal
-from PySide6.QtGui import QStandardItem, QStandardItemModel
+from PySide6.QtGui import QColor, QPalette, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHeaderView, QHBoxLayout,
     QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabWidget, QTableView,
-    QPlainTextEdit, QInputDialog,
+    QPlainTextEdit, QInputDialog, QLineEdit,
     QTreeView, QVBoxLayout, QWidget,
 )
 
@@ -23,7 +24,9 @@ from appearance import Appearance, HOLIDAY_EMOJI, SCHEMES, load_appearance, save
 from class_progress import ClassProgress
 from crm_browser import BrowserCrm, CrmSnapshot
 from excel_report import save_report
-from payment_mode import PaymentMode, load_payment_mode, save_payment_mode
+from payment_mode import (
+    PaymentMode, load_payment_mode, load_tariffs, save_payment_mode, save_tariffs, validate_tariffs,
+)
 import updater
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import HolidayHeader, SchoolsTree
@@ -41,6 +44,8 @@ class PaymentsTable(QAbstractTableModel):
         super().__init__(parent)
         self.rows = ()
         self.statuses = {}
+        self.tariffs = PaymentMode.NEW_YEAR.tariffs
+        self.warning = self.warning_text = None
 
     def set_rows(self, rows, statuses=None):
         self.beginResetModel()
@@ -60,9 +65,15 @@ class PaymentsTable(QAbstractTableModel):
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or role != Qt.ItemDataRole.DisplayRole:
+        if not index.isValid():
             return None
         row = self.rows[index.row()]
+        if role in (Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ForegroundRole):
+            if row.needs_tariff_review(self.tariffs):
+                return self.warning if role == Qt.ItemDataRole.BackgroundRole else self.warning_text
+            return None
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
         return (row.name, money(row.amount), row.quantity, self.statuses.get(row.order_id, ""))[index.column()]
 
 
@@ -70,20 +81,21 @@ def money(amount):
     return f"{amount:,}".replace(",", " ") + " ₽"
 
 
-def demo_report(day: date, mode: PaymentMode) -> DailyReport:
+def demo_report(day: date, mode: PaymentMode, tariffs=None) -> DailyReport:
+    tariffs = mode.tariffs if tariffs is None else tariffs
     schools = []
     for school in range(1, 31):
         name = f"Школа {school}"
         classes = []
         for grade in range(1, 11):
             rows = tuple(
-                Payment(name, str(grade), "А", f"Ученик {number:02}", mode.tariffs[number % 4],
+                Payment(name, str(grade), "А", f"Ученик {number:02}", tariffs[(number - 1) % len(tariffs)],
                         1, f"{school:02}{grade:02}{number:02}")
                 for number in range(1, 26)
             )
             classes.append(ClassPayments(f"{grade} А", rows))
         schools.append(SchoolPayments(name, tuple(classes)))
-    return DailyReport(day, tuple(schools), (), mode)
+    return DailyReport(day, tuple(schools), (), mode, tariffs)
 
 
 class Preview(QMainWindow, QtEditing):
@@ -120,6 +132,8 @@ class Preview(QMainWindow, QtEditing):
         self.confirmed = {}
         self.own_appearance_path = profile / "appearance.json"
         self.mode_path = profile / "payment-mode.txt"
+        self.tariff_path = profile / "payment-tariffs.json"
+        self.tariff_settings = load_tariffs(self.tariff_path)
         appearance_path = self.own_appearance_path
         if not appearance_path.is_file():
             appearance_path = local / "Oplati" / "appearance.json"
@@ -353,6 +367,30 @@ class Preview(QMainWindow, QtEditing):
     def apply_appearance(self):
         palette = self.appearance.palette
         modern = self.appearance.modern
+        colors = QPalette()
+        for role, color in {
+            QPalette.ColorRole.Window: palette.canvas,
+            QPalette.ColorRole.WindowText: palette.text,
+            QPalette.ColorRole.Base: palette.surface,
+            QPalette.ColorRole.AlternateBase: palette.stripe,
+            QPalette.ColorRole.Text: palette.text,
+            QPalette.ColorRole.Button: palette.stripe,
+            QPalette.ColorRole.ButtonText: palette.text,
+            QPalette.ColorRole.Highlight: palette.selection,
+            QPalette.ColorRole.HighlightedText: palette.text,
+            QPalette.ColorRole.PlaceholderText: palette.muted,
+            QPalette.ColorRole.ToolTipBase: palette.surface,
+            QPalette.ColorRole.ToolTipText: palette.text,
+            QPalette.ColorRole.Link: palette.accent,
+            QPalette.ColorRole.BrightText: palette.on_accent,
+        }.items():
+            colors.setColor(role, QColor(color))
+        for role in (QPalette.ColorRole.Text, QPalette.ColorRole.WindowText, QPalette.ColorRole.ButtonText):
+            colors.setColor(QPalette.ColorGroup.Disabled, role, QColor(palette.disabled_text))
+        QApplication.setPalette(colors)
+        self.payments.warning = QColor(palette.warning)
+        self.payments.warning_text = QColor(palette.warning_text)
+        self.payment_table.viewport().update()
         self.subtitle.setVisible(not modern)
         self.title.setText(self.appearance.window_heading)
         self.trim.setVisible(self.appearance.scheme in HOLIDAY_EMOJI)
@@ -396,7 +434,7 @@ class Preview(QMainWindow, QtEditing):
         accent.setObjectName("accent")
         self.setStyleSheet(f"""
             QWidget {{ font: 10pt "Segoe UI"; color: {palette.text}; }}
-            #canvas {{ background: {palette.canvas}; }}
+            #canvas, QDialog, QMessageBox, QMenu {{ background: {palette.canvas}; }}
             #panel, QTabWidget::pane {{ background: {palette.surface}; }}
             #hero {{ background: {palette.header}; }}
             #heroTitle {{ color: {palette.header_text}; font: 600 {18 if modern else 22}pt "Segoe UI"; }}
@@ -405,7 +443,7 @@ class Preview(QMainWindow, QtEditing):
             #muted {{ color: {palette.muted}; }}
             #sectionTitle {{ color: {palette.title}; font: 600 14pt "Segoe UI"; }}
             #value {{ color: {palette.title}; font: 600 {13 if modern else 17}pt "Segoe UI"; }}
-            QTreeView, QTableView, QPlainTextEdit, QInputDialog, QDateEdit {{
+            QTreeView, QTableView, QPlainTextEdit, QInputDialog, QLineEdit, QDateEdit {{
                 background: {palette.surface}; alternate-background-color: {palette.stripe};
                 border: 1px solid {palette.border}; selection-background-color: {palette.selection};
                 selection-color: {palette.text};
@@ -413,6 +451,12 @@ class Preview(QMainWindow, QtEditing):
             QHeaderView::section, QTabBar::tab, QPushButton {{
                 background: {palette.stripe}; border: 1px solid {palette.border}; padding: 4px 8px;
             }}
+            QAbstractItemView::item:selected, QMenu::item:selected {{
+                background: {palette.selection}; color: {palette.text};
+            }}
+            QCalendarWidget QWidget#qt_calendar_navigationbar {{ background: {palette.header}; }}
+            QCalendarWidget QToolButton {{ color: {palette.header_text}; background: {palette.header}; }}
+            QCalendarWidget QToolButton:hover {{ background: {palette.accent}; color: {palette.on_accent}; }}
             QTabBar::tab:selected, QPushButton:hover {{ background: {palette.hover}; }}
             QPushButton:disabled {{ background: {palette.disabled}; color: {palette.disabled_text}; }}
             QPushButton#accent:enabled, QFrame#hero QPushButton:checked {{
@@ -435,6 +479,7 @@ class Preview(QMainWindow, QtEditing):
         schemes.setCurrentIndex(schemes.findData(self.appearance.scheme))
         layout.addRow("Дизайн", design)
         layout.addRow("Цветовая схема", schemes)
+        layout.addRow(self.button("Тарифы НГ и Виньеток…", lambda: self.show_tariffs(dialog)))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
@@ -461,6 +506,92 @@ class Preview(QMainWindow, QtEditing):
         else:
             self.appearance = previous
         self.apply_appearance()
+
+    def show_tariffs(self, parent=None):
+        dialog = QDialog(parent or self)
+        dialog.setWindowTitle("Тарифы НГ и Виньеток")
+        dialog.setMinimumWidth(530)
+        form = QFormLayout(dialog)
+        fields = {}
+        for mode in PaymentMode:
+            field = QLineEdit(", ".join(map(str, self.tariff_settings[mode])))
+            label = QLabel("Учитываются " + mode.amount_rule + ".")
+            label.setWordWrap(True)
+            fields[mode] = field
+            form.addRow(mode.label + " (₽)", field)
+            form.addRow("", label)
+        help_text = QLabel("Перечислите базовые цены через запятую. Половины и кратные рассчитываются автоматически.")
+        help_text.setWordWrap(True)
+        form.addRow(help_text)
+
+        def save():
+            updated = {}
+            for mode, field in fields.items():
+                try:
+                    parts = re.split(r"[,;\s]+", field.text().strip())
+                    updated[mode] = validate_tariffs(int(part) for part in parts)
+                except ValueError:
+                    QMessageBox.warning(dialog, "Проверьте тарифы",
+                                        f"{mode.label}: укажите разные положительные чётные суммы в рублях.")
+                    field.setFocus()
+                    return
+            try:
+                save_tariffs(self.tariff_path, updated)
+            except OSError as error:
+                QMessageBox.warning(dialog, "Тарифы", str(error))
+                return
+            active_changed = updated[self.current_mode] != self.tariff_settings[self.current_mode]
+            self.rebase_payment_edits(updated)
+            self.tariff_settings = updated
+            if active_changed:
+                self.refresh(preserve_crm=True)
+                if self.browser_connected and self.crm_button.isEnabled() and self.source is not None:
+                    self.connect_crm()
+            dialog.accept()
+
+        buttons = self.dialog_buttons(dialog, form)
+        buttons.accepted.connect(save)
+        reset = buttons.addButton("Вернуть стандартные", QDialogButtonBox.ButtonRole.ResetRole)
+
+        def use_defaults():
+            for mode, field in fields.items():
+                field.setText(", ".join(map(str, mode.tariffs)))
+
+        reset.clicked.connect(use_defaults)
+        dialog.exec()
+
+    def rebase_payment_edits(self, updated):
+        if self.source is None:
+            return
+        reports = {}
+
+        def base_groups(mode, day, tariffs):
+            key = mode, day, tariffs
+            if key not in reports:
+                report = self.source.report(day, mode, tariffs=tariffs)
+                reports[key] = {(school.name, group.label): group.payments
+                                for school in report.schools for group in school.classes}
+            return reports[key]
+
+        for key, edited in tuple(self.payment_edits.items()):
+            mode, day, school, label = key
+            before, after = self.tariff_settings[mode], updated[mode]
+            if before == after:
+                continue
+            group_key = school, label
+            old = base_groups(mode, day, before).get(group_key, ())
+            new = base_groups(mode, day, after).get(group_key, ())
+            old_rows = {row.order_id: row for row in old}
+            edited_rows = {row.order_id: row for row in edited}
+            rebased = tuple(edited_rows.get(row.order_id, row) for row in new
+                            if row.order_id not in old_rows or row.order_id in edited_rows)
+            new_ids = {row.order_id for row in new}
+            rebased += tuple(row for row in edited if row.order_id not in new_ids
+                             and old_rows.get(row.order_id) != row)
+            if rebased == new:
+                self.payment_edits.pop(key)
+            else:
+                self.payment_edits[key] = rebased
 
     def export_file(self):
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить Excel", "Оплаты.xlsx", "Excel (*.xlsx)")
@@ -929,9 +1060,11 @@ class Preview(QMainWindow, QtEditing):
         version = updater.VERSION if self.release_build() else "Qt"
         self.setWindowTitle(f"Оплаты по школам — {mode.label} — {version}")
         if self.source is not None:
-            report = self.source.report(day, mode)
+            report = self.source.report(day, mode, tariffs=self.tariff_settings[mode])
         else:
-            report = demo_report(day, mode) if self.demo_enabled else DailyReport(day, (), (), mode)
+            tariffs = self.tariff_settings[mode]
+            report = demo_report(day, mode, tariffs) if self.demo_enabled else DailyReport(day, (), (), mode, tariffs)
+        self.payments.tariffs = report.tariffs
         self.base_report = report
         self.report = report = replace(report, schools=tuple(
             replace(school, classes=tuple(

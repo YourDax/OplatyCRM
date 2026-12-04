@@ -1,3 +1,4 @@
+import json
 from enum import Enum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,6 +39,45 @@ def save_payment_mode(path: Path, mode: PaymentMode) -> None:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
             temporary = Path(file.name)
             file.write(mode.key + "\n")
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def validate_tariffs(values):
+    tariffs = tuple(values)
+    if not tariffs or any(type(value) is not int or value < 2 or value % 2 for value in tariffs):
+        raise ValueError("Укажите положительные чётные суммы в рублях, чтобы половина тарифа оставалась целым числом.")
+    if len(set(tariffs)) != len(tariffs):
+        raise ValueError("Уберите повторяющиеся тарифы.")
+    return tariffs
+
+
+def load_tariffs(path: Path):
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stored = {}
+    result = {}
+    for mode in PaymentMode:
+        values = stored.get(mode.key) if isinstance(stored, dict) else None
+        try:
+            result[mode] = validate_tariffs(values) if isinstance(values, list) else mode.tariffs
+        except ValueError:
+            result[mode] = mode.tariffs
+    return result
+
+
+def save_tariffs(path: Path, rates):
+    data = {mode.key: validate_tariffs(rates[mode]) for mode in PaymentMode}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(data, file, indent=2)
+            file.write("\n")
         temporary.replace(path)
     finally:
         if temporary is not None:

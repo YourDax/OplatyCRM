@@ -386,7 +386,7 @@ def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> Reconciliat
 
 
 def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None = None,
-                         *, mode: PaymentMode = PaymentMode.NEW_YEAR) -> ClassReconciliation:
+                         *, mode: PaymentMode = PaymentMode.NEW_YEAR, tariffs=None) -> ClassReconciliation:
     if deal is None:
         deal = next((row.deal for row in rows if row.deal), None)
     if deal is None:
@@ -400,7 +400,7 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
         if row.status not in CONFIRMED_MATCHES:
             detail = f" ({row.detail})" if row.detail else ""
             exceptions.append(f"{row.payment.name} — {row.status}{detail}")
-        elif not row.payment.is_single_tariff(mode):
+        elif not row.payment.is_single_tariff(mode, tariffs=tariffs):
             exceptions.append(f"{row.payment.name} — сумма или состав заказа требуют проверки")
         elif row.matched_name:
             safe_matches[normalize(row.matched_name)].append(row)

@@ -4,7 +4,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 try:
-    from PySide6.QtCore import QDate, QTimer
+    from PySide6.QtCore import QDate, Qt, QTimer
+    from PySide6.QtGui import QPalette
     from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton
 except ModuleNotFoundError as error:
     if error.name != "PySide6":
@@ -14,6 +15,8 @@ except ModuleNotFoundError as error:
 from appearance import Appearance, SCHEMES
 from crm_browser import Card, CrmSnapshot, DraftResult, Note
 from qt_preview import Preview
+from payment_mode import PaymentMode, load_tariffs
+from excel_report import AMBER, create_workbook
 import test_payments
 from reconciliation import load_mappings, load_school_aliases, mapping_key
 from test_payments import payment_row
@@ -29,6 +32,7 @@ class QtMigrationTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(fixture.folder)}))
+        self.fixture = fixture
         self.path = fixture.source([
             payment_row("qt-test", **{"школа": "Школа 1002", "класс": "1", "Класс_буква": "Б"})
         ])
@@ -136,6 +140,54 @@ class QtMigrationTests(unittest.TestCase):
             window.compare_button.click()
         self.assertEqual(window.comparison.rows[0].status, "Подтверждено менеджером")
         self.assertEqual(window.class_view.debtors, ("Иванов Иван",))
+
+    def test_custom_tariffs_apply_to_import_hints_and_export(self):
+        window = self.window
+        self.fixture.source([
+            payment_row("new-full", price=1700, products="Фото - 1x1700 = 1700"),
+            payment_row("new-half", price=850),
+            payment_row("new-many", price=3400, products="Фото - 2x1700 = 3400"),
+            payment_row("vignette", price=1910),
+        ])
+        window.load_file(self.path)
+        self.wait_for(window.open_file)
+        self.assertEqual(window.report.count, 0)
+        QTimer.singleShot(0, lambda: self.submit_editor(QLineEdit, ("1700", "1910")))
+        window.show_tariffs()
+        self.assertEqual(window.report.count, 3)
+        self.assertEqual(load_tariffs(window.tariff_path)[PaymentMode.VIGNETTES], (1910,))
+        expected = {"new-full": False, "new-half": True, "new-many": True}
+        for index, row in enumerate(window.payments.rows):
+            color = window.payments.index(index, 0).data(Qt.ItemDataRole.BackgroundRole)
+            self.assertEqual(color is not None, expected[row.order_id])
+        book = create_workbook(window.report)
+        try:
+            self.assertIn("1700 ₽", book.active["A3"].value)
+            sheet = book.worksheets[1]
+            colors = {value.value: value.fill.fgColor.rgb for row in sheet.iter_rows(min_col=2, max_col=2)
+                      for value in row if isinstance(value.value, int)}
+            self.assertEqual(colors[850], f"00{AMBER}")
+            self.assertEqual(colors[3400], f"00{AMBER}")
+            self.assertNotEqual(colors[1700], f"00{AMBER}")
+        finally:
+            book.close()
+        window.switch_mode(PaymentMode.VIGNETTES)
+        self.assertEqual(window.report.tariffs, (1910,))
+        self.assertEqual([row.order_id for row in window.payments.rows], ["vignette"])
+
+    def test_dark_theme_palette_applies_to_dialog_inputs(self):
+        for scheme in ("graphite", "new_year_night"):
+            with self.subTest(scheme=scheme):
+                window = self.window
+                window.appearance = Appearance("modern", scheme)
+                window.apply_appearance()
+                field = QLineEdit(window)
+                field.ensurePolished()
+                colors = field.palette()
+                palette = window.appearance.palette
+                self.assertEqual(colors.color(QPalette.ColorRole.Base).name().upper(), palette.surface)
+                self.assertEqual(colors.color(QPalette.ColorRole.Text).name().upper(), palette.text)
+                self.assertEqual(colors.color(QPalette.ColorRole.HighlightedText).name().upper(), palette.text)
 
     def test_browser_actions_and_all_themes_keep_selected_class(self):
         window = self.window

@@ -166,7 +166,7 @@ class QtEditing:
             matched_rows = tuple(match_payment(payment, (deal,)) for payment in group.payments)
         if deal is None:
             return None
-        view = class_reconciliation(matched_rows, deal, mode=self.current_mode)
+        view = class_reconciliation(matched_rows, deal, mode=self.current_mode, tariffs=self.report.tariffs)
         manual = self.roster_edits.get((key, "result"))
         if manual is not None:
             names, previous_credits = manual
