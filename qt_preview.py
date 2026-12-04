@@ -3,26 +3,35 @@ import os
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Thread
 
-from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, Qt, QTimer, Signal
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHeaderView, QHBoxLayout,
     QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabWidget, QTableView,
-    QPlainTextEdit,
+    QPlainTextEdit, QInputDialog,
     QTreeView, QVBoxLayout, QWidget,
 )
 
 from appearance import Appearance, HOLIDAY_EMOJI, SCHEMES, load_appearance, save_appearance
 from class_progress import ClassProgress
-from crm_browser import BrowserCrm
+from crm_browser import BrowserCrm, CrmSnapshot
 from excel_report import save_report
-from payment_mode import PaymentMode
+from payment_mode import PaymentMode, load_payment_mode, save_payment_mode
+import updater
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments, key as payment_key, read_payments
-from reconciliation import class_reconciliation, load_mappings, load_school_aliases, reconcile
+from qt_appearance import HolidayHeader, SchoolsTree
+from qt_editing import QtEditing
+from reconciliation import (
+    SCHOOL_NAMES_KEY, load_mappings, load_school_aliases, mapping_key, normalize, reconcile,
+    save_mappings, save_school_aliases,
+)
 
 
 class PaymentsTable(QAbstractTableModel):
@@ -77,9 +86,10 @@ def demo_report(day: date, mode: PaymentMode) -> DailyReport:
     return DailyReport(day, tuple(schools), (), mode)
 
 
-class Preview(QMainWindow):
+class Preview(QMainWindow, QtEditing):
     imported = Signal(object)
     crm_finished = Signal(object)
+    crm_action_finished = Signal(object)
     entry_role = Qt.ItemDataRole.UserRole + 1
 
     def __init__(self):
@@ -88,17 +98,28 @@ class Preview(QMainWindow):
         self.resize(1290, 755)
         self.setMinimumSize(980, 590)
         self.source = None
+        self.demo_enabled = not self.release_build()
+        self.browser_connected = False
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.imported.connect(self.finish_import, Qt.ConnectionType.QueuedConnection)
 
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        profile = local / ("Oplati" if self.release_build() else "OplatiQtPreview")
         self.crm_dir = local / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
-        self.browser = BrowserCrm(local / "OplatiQtPreview" / "browser-profile")
+        browser_profile = self.crm_dir / "browser-profile" if self.release_build() else profile / "browser-profile"
+        self.browser = BrowserCrm(browser_profile)
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
         self.crm_finished.connect(self.finish_crm, Qt.ConnectionType.QueuedConnection)
+        self.crm_action_finished.connect(self.finish_crm_action, Qt.ConnectionType.QueuedConnection)
+        self.snapshot = None
         self.comparison = None
         self.class_view = None
-        self.own_appearance_path = local / "OplatiQtPreview" / "appearance.json"
+        self.current_class = None
+        self.payment_edits = {}
+        self.roster_edits = {}
+        self.confirmed = {}
+        self.own_appearance_path = profile / "appearance.json"
+        self.mode_path = profile / "payment-mode.txt"
         appearance_path = self.own_appearance_path
         if not appearance_path.is_file():
             appearance_path = local / "Oplati" / "appearance.json"
@@ -113,7 +134,7 @@ class Preview(QMainWindow):
         outer = QVBoxLayout(center)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        self.hero = QFrame()
+        self.hero = HolidayHeader()
         self.hero.setObjectName("hero")
         outer.addWidget(self.hero)
         self.hero_layout = QHBoxLayout(self.hero)
@@ -133,7 +154,7 @@ class Preview(QMainWindow):
             button.clicked.connect(lambda _checked=False, value=mode: self.switch_mode(value))
             self.mode_buttons[mode] = button
             self.hero_layout.addWidget(button)
-        self.current_mode = PaymentMode.NEW_YEAR
+        self.current_mode = load_payment_mode(self.mode_path)
         self.hero_layout.addWidget(self.button("Настройки", self.show_settings))
         self.trim = QFrame()
         self.trim.setObjectName("trim")
@@ -149,6 +170,7 @@ class Preview(QMainWindow):
         self.toolbar_grid = QGridLayout(self.toolbar)
         self.open_file = self.button("Загрузить Excel…", self.choose_file)
         self.demo = self.button("Демо", self.show_demo)
+        self.demo.setVisible(not self.release_build())
         self.history = self.button("История…", self.show_history)
         self.file_label = QLabel()
         self.file_label.setObjectName("muted")
@@ -164,6 +186,8 @@ class Preview(QMainWindow):
         self.crm_button = self.button("Подключить amoCRM…", self.connect_crm)
         self.crm_label = QLabel("Подключите amoCRM для сверки с должниками.")
         self.crm_label.setObjectName("muted")
+        self.alias_button = self.button("Сокращения школ…", self.edit_aliases)
+        self.compare_button = self.button("Сверка с должниками", self.show_comparison)
 
         metrics = QHBoxLayout()
         self.body_layout.addLayout(metrics)
@@ -191,7 +215,7 @@ class Preview(QMainWindow):
         school_title = QLabel("Школы и классы")
         school_title.setObjectName("sectionTitle")
         school_layout.addWidget(school_title)
-        self.schools = QTreeView()
+        self.schools = SchoolsTree()
         school_layout.addWidget(self.schools, 1)
         self.schools.setUniformRowHeights(True)
         self.groups = QStandardItemModel(self.schools)
@@ -225,6 +249,7 @@ class Preview(QMainWindow):
         paid.setContentsMargins(4, 4, 4, 4)
         paid.addWidget(QLabel("Оплаты из выгрузки"))
         table = QTableView()
+        self.payment_table = table
         self.payments = PaymentsTable(table)
         table.setModel(self.payments)
         table.verticalHeader().hide()
@@ -233,36 +258,78 @@ class Preview(QMainWindow):
             table.setColumnWidth(column, width)
         table.setAlternatingRowColors(True)
         paid.addWidget(table, 1)
+        payment_actions = QGridLayout()
+        self.payment_buttons = [
+            self.button("Добавить", lambda: self.edit_payment(add=True)),
+            self.button("Изменить", self.edit_payment),
+            self.button("Удалить", self.delete_payment),
+            self.button("Восстановить", self.reset_payments),
+        ]
+        for index, button in enumerate(self.payment_buttons):
+            payment_actions.addWidget(button, index // 2, index % 2)
+        paid.addLayout(payment_actions)
+        table.doubleClicked.connect(lambda _index: self.edit_payment())
+        table.selectionModel().currentChanged.connect(lambda *_: self.update_actions())
         comparison.addWidget(paid_panel)
         debt_panel = QWidget()
         debt = QVBoxLayout(debt_panel)
         debt.setContentsMargins(4, 4, 4, 4)
         debt.addWidget(QLabel("Должники после сверки"))
-        debt_table = QTreeView()
+        debt_table = self.debt_table = QTreeView()
+        debt_table.setSelectionMode(QTreeView.SelectionMode.ExtendedSelection)
         debt_model = self.debt_model = QStandardItemModel(debt_table)
         debt_model.setHorizontalHeaderLabels(("Имя",))
         debt_table.setModel(debt_model)
         debt.addWidget(debt_table, 1)
+        debt_actions = QVBoxLayout()
+        self.remove_debt = self.button("Убрать выбранных", self.remove_debtors)
+        self.edit_debt = self.button("Редактировать…", lambda: self.edit_roster("result"))
+        debt_actions.addWidget(self.remove_debt)
+        debt_actions.addWidget(self.edit_debt)
+        debt.addLayout(debt_actions)
+        debt_table.selectionModel().selectionChanged.connect(lambda *_: self.update_actions())
         comparison.addWidget(debt_panel)
         comparison.setStretchFactor(0, 3)
         comparison.setStretchFactor(1, 2)
         self.rosters = []
-        for caption in ("Список на заказ", "Долг из amoCRM"):
+        self.roster_buttons = []
+        for section, caption in (("order", "Список на заказ"), ("raw", "Долг из amoCRM")):
+            page = QWidget()
+            roster_layout = QVBoxLayout(page)
             text = QPlainTextEdit()
             text.setReadOnly(True)
-            tabs.addTab(text, caption)
+            roster_layout.addWidget(text)
+            edit = self.button("Редактировать…", lambda _checked=False, key=section: self.edit_roster(key))
+            roster_layout.addWidget(edit, alignment=Qt.AlignmentFlag.AlignLeft)
+            tabs.addTab(page, caption)
             self.rosters.append(text)
+            self.roster_buttons.append(edit)
         self.copy_debt = self.button("Скопировать должников", self.copy_debtors)
-        workspace_layout.addWidget(self.copy_debt, alignment=Qt.AlignmentFlag.AlignRight)
+        self.paste_lists = self.button("Вставить заказ и долг…", lambda: self.edit_roster("paste"))
+        self.open_deal = self.button("Открыть в amoCRM", self.open_selected_deal)
+        self.write_debt_button = self.button("Обновить долг в amoCRM", self.prepare_debt)
+        class_actions = QGridLayout()
+        for index, button in enumerate((self.paste_lists, self.open_deal, self.write_debt_button, self.copy_debt)):
+            class_actions.addWidget(button, index // 2, index % 2)
+        workspace_layout.addLayout(class_actions)
         split.addWidget(workspace)
         split.setChildrenCollapsible(False)
         split.setStretchFactor(1, 1)
         split.setSizes([320, 960])
         self.footer = QLabel()
         self.footer.setObjectName("muted")
-        self.body_layout.addWidget(self.footer)
+        footer = QHBoxLayout()
+        footer.addWidget(self.footer, 1)
+        self.warnings_button = self.button("Предупреждения", self.show_warnings)
+        footer.addWidget(self.warnings_button)
+        self.body_layout.addLayout(footer)
         self.apply_appearance()
         self.refresh()
+
+    @staticmethod
+    def release_build():
+        return (sys.platform == "win32" and getattr(sys, "frozen", False)
+                and Path(sys.executable).name.casefold() == updater.APP_EXE.casefold())
 
     @staticmethod
     def button(text, action):
@@ -271,8 +338,17 @@ class Preview(QMainWindow):
         return button
 
     def switch_mode(self, mode):
+        try:
+            save_payment_mode(self.mode_path, mode)
+        except OSError as error:
+            QMessageBox.warning(self, "Режим сверки", str(error))
+            self.mode_buttons[mode].setChecked(False)
+            self.mode_buttons[self.current_mode].setChecked(True)
+            return
         self.current_mode = mode
         self.refresh()
+        if self.browser_connected and self.crm_button.isEnabled() and self.source is not None:
+            self.connect_crm()
 
     def apply_appearance(self):
         palette = self.appearance.palette
@@ -280,6 +356,8 @@ class Preview(QMainWindow):
         self.subtitle.setVisible(not modern)
         self.title.setText(self.appearance.window_heading)
         self.trim.setVisible(self.appearance.scheme in HOLIDAY_EMOJI)
+        self.hero.set_appearance(self.appearance)
+        self.schools.set_appearance(self.appearance)
         self.hero_layout.setContentsMargins(18 if modern else 25, 6 if modern else 12, 18, 6 if modern else 12)
         self.body_layout.setContentsMargins(14 if modern else 22, 8, 14 if modern else 22, 6)
         self.toolbar_grid.setContentsMargins(12, 5 if modern else 8, 12, 5 if modern else 8)
@@ -294,7 +372,9 @@ class Preview(QMainWindow):
             for column, widget in enumerate(controls):
                 self.toolbar_grid.addWidget(widget, 0, column)
             self.toolbar_grid.addWidget(self.crm_button, 1, 0)
-            self.toolbar_grid.addWidget(self.crm_label, 1, 1, 1, len(controls) - 1)
+            self.toolbar_grid.addWidget(self.crm_label, 1, 1, 1, 4)
+            self.toolbar_grid.addWidget(self.alias_button, 1, 5, 1, 2)
+            self.toolbar_grid.addWidget(self.compare_button, 1, 7, 1, 2)
         else:
             for column, widget in ((0, self.open_file), (1, self.file_label), (4, self.export),
                                    (5, self.open_report_button)):
@@ -303,7 +383,9 @@ class Preview(QMainWindow):
                 self.toolbar_grid.addWidget(top, 0, column)
                 self.toolbar_grid.addWidget(bottom, 1, column)
             self.toolbar_grid.addWidget(self.crm_button, 2, 0)
-            self.toolbar_grid.addWidget(self.crm_label, 2, 1, 1, 4)
+            self.toolbar_grid.addWidget(self.crm_label, 2, 1, 1, 2)
+            self.toolbar_grid.addWidget(self.alias_button, 2, 3)
+            self.toolbar_grid.addWidget(self.compare_button, 2, 4)
             self.toolbar_grid.addWidget(self.demo, 2, 5)
         for layout in self.metric_layouts:
             layout.setDirection(QHBoxLayout.Direction.LeftToRight if modern else QHBoxLayout.Direction.TopToBottom)
@@ -323,7 +405,7 @@ class Preview(QMainWindow):
             #muted {{ color: {palette.muted}; }}
             #sectionTitle {{ color: {palette.title}; font: 600 14pt "Segoe UI"; }}
             #value {{ color: {palette.title}; font: 600 {13 if modern else 17}pt "Segoe UI"; }}
-            QTreeView, QTableView, QPlainTextEdit, QDateEdit {{
+            QTreeView, QTableView, QPlainTextEdit, QInputDialog, QDateEdit {{
                 background: {palette.surface}; alternate-background-color: {palette.stripe};
                 border: 1px solid {palette.border}; selection-background-color: {palette.selection};
                 selection-color: {palette.text};
@@ -359,15 +441,26 @@ class Preview(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addRow(buttons)
+        previous = self.appearance
+
+        def preview(*_):
+            self.appearance = Appearance(design.currentData(), schemes.currentData())
+            self.apply_appearance()
+
+        design.currentIndexChanged.connect(preview)
+        schemes.currentIndexChanged.connect(preview)
         if dialog.exec():
             selected = Appearance(design.currentData(), schemes.currentData())
             try:
                 save_appearance(self.own_appearance_path, selected)
             except OSError as error:
                 QMessageBox.warning(self, "Настройки", str(error))
-                return
-            self.appearance = selected
-            self.apply_appearance()
+                self.appearance = previous
+            else:
+                self.appearance = selected
+        else:
+            self.appearance = previous
+        self.apply_appearance()
 
     def export_file(self):
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить Excel", "Оплаты.xlsx", "Excel (*.xlsx)")
@@ -391,18 +484,31 @@ class Preview(QMainWindow):
 
     def connect_crm(self):
         self.crm_button.setEnabled(False)
+        self.update_actions()
         self.crm_label.setText("Открываем окно amoCRM…")
         report = self.report if self.source is not None else None
         mode = self.current_mode
         mappings = load_mappings(mode.data_path(self.crm_dir / "crm-mappings.json"))
         aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
+        cache_path = mode.data_path(self.crm_dir / "crm-deal-cache.json")
+        cached = load_mappings(cache_path)
 
         def load():
             self.browser.open()
             if report is None or not report.count:
                 return None
-            snapshot = self.browser.search(report, mappings, aliases, refresh=True)
-            return reconcile(report, snapshot.as_crm(), mappings, school_aliases=aliases)
+            snapshot = self.browser.search(report, mappings, aliases, cached_deals=cached, refresh=self.browser_connected)
+            if snapshot.cache_updates and self.release_build():
+                for key, value in snapshot.cache_updates:
+                    if value is None:
+                        cached.pop(key, None)
+                    else:
+                        cached[key] = value
+                try:
+                    save_mappings(cache_path, cached)
+                except OSError:
+                    pass
+            return snapshot
 
         future = self.crm_pool.submit(load)
         future.add_done_callback(lambda completed: self.crm_finished.emit((report, completed)))
@@ -412,18 +518,275 @@ class Preview(QMainWindow):
         self.crm_button.setEnabled(True)
         self.crm_button.setText("Обновить amoCRM")
         try:
-            comparison = future.result()
+            snapshot = future.result()
         except Exception as error:
             self.crm_label.setText(str(error))
+            self.update_actions()
             return
         if report is not None and report is not self.report:
             self.crm_label.setText("Отчёт изменился. Обновите amoCRM.")
+            self.update_actions()
             return
-        if comparison is None:
+        self.browser_connected = True
+        if snapshot is None:
             self.crm_label.setText("Войдите в открытом браузере, загрузите Excel и обновите amoCRM.")
+            self.update_actions()
             return
-        self.comparison = comparison
-        self.crm_label.setText(f"Воронка (ФМ) · карточек: {comparison.deal_count} · проверить: {len(comparison.issues)}")
+        self.snapshot = snapshot
+        self.recompute_crm()
+        self.crm_label.setText(f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}")
+        self.select_group(self.schools.currentIndex(), QModelIndex())
+
+    def mapping_path(self):
+        return self.current_mode.data_path(self.crm_dir / "crm-mappings.json")
+
+    def recompute_crm(self):
+        self.comparison = None
+        if self.snapshot is None:
+            return
+        crm = self.snapshot.as_crm()
+        aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
+        mappings = load_mappings(self.mapping_path())
+        original = reconcile(self.report, crm, mappings, require_saved_mapping=True, school_aliases=aliases)
+        for row in original.rows:
+            if row.deal is None:
+                continue
+            source = (self.current_mode, self.report.day, "class", mapping_key(row.payment))
+            target = self.list_key(row.deal)
+            for section in ("order", "raw", "result"):
+                if (source, section) in self.roster_edits:
+                    self.roster_edits.setdefault((target, section), self.roster_edits.pop((source, section)))
+        crm = replace(crm, deals=tuple(self.apply_roster_edits(deal, self.list_key(deal)) for deal in crm.deals))
+        result = reconcile(self.report, crm, mappings, require_saved_mapping=True, school_aliases=aliases)
+        rows = []
+        for row in result.rows:
+            person = self.confirmed.get((row.payment.order_id, row.deal.deal_id)) if row.deal else None
+            if person and person in row.deal.people:
+                status = "Групповой заказ — проверить" if (row.payment.quantity or 0) > 1 else "Подтверждено менеджером"
+                row = replace(row, matched_name=person, status=status, detail="Участника выбрал менеджер")
+            rows.append(row)
+        self.comparison = replace(result, rows=tuple(rows))
+
+    def update_actions(self):
+        active = self.current_class is not None and self.crm_button.isEnabled()
+        selected = self.selected_payment() is not None
+        self.payment_buttons[0].setEnabled(active)
+        for button in self.payment_buttons[1:3]:
+            button.setEnabled(active and selected)
+        self.payment_buttons[3].setEnabled(active and self.payment_key() in self.payment_edits)
+        for button in (*self.roster_buttons, self.paste_lists):
+            button.setEnabled(active)
+        can_copy = bool(self.class_view and self.class_view.can_copy)
+        self.copy_debt.setEnabled(can_copy)
+        self.edit_debt.setEnabled(active and self.class_view is not None)
+        self.remove_debt.setEnabled(active and bool(self.debt_table.selectionModel().selectedRows()))
+        card = self.selected_crm_card()
+        self.open_deal.setEnabled(self.crm_button.isEnabled() and card is not None)
+        self.write_debt_button.setEnabled(self.crm_button.isEnabled() and card is not None
+                                          and not card.read_error and len(card.debts) <= 1 and can_copy)
+        self.compare_button.setEnabled(self.comparison is not None and self.crm_button.isEnabled())
+        self.warnings_button.setEnabled(bool(self.warning_lines()))
+
+    def selected_crm_card(self):
+        if self.snapshot and self.class_view and self.class_view.deal:
+            return next((card for card in self.snapshot.cards if card.id == self.class_view.deal.deal_id), None)
+        return None
+
+    def crm_action(self, status, operation, kind):
+        self.crm_label.setText(status)
+        self.crm_button.setEnabled(False)
+        self.update_actions()
+        future = self.crm_pool.submit(operation)
+        future.add_done_callback(lambda completed: self.crm_action_finished.emit((kind, completed)))
+
+    def open_selected_deal(self):
+        card = self.selected_crm_card()
+        if card is not None and self.open_deal.isEnabled():
+            mode = self.current_mode
+            self.crm_action("Открываем карточку…", lambda: self.browser.open_matching_card(card.id, mode), "open")
+
+    def prepare_debt(self):
+        card = self.selected_crm_card()
+        if card is not None and self.write_debt_button.isEnabled():
+            mode = self.current_mode
+            text = self.class_view.clipboard_text
+            self.crm_action("Открываем редактор примечания в amoCRM…",
+                            lambda: self.browser.prepare_debt(card, text, mode=mode), "draft")
+
+    def finish_crm_action(self, result):
+        kind, future = result
+        self.crm_button.setEnabled(True)
+        try:
+            value = future.result()
+        except Exception as error:
+            self.crm_label.setText(str(error))
+        else:
+            if kind == "draft":
+                if not value.prepared and self.snapshot is not None:
+                    self.snapshot = self.snapshot.with_card(value.card)
+                    self.recompute_crm()
+                    self.select_group(self.schools.currentIndex(), QModelIndex())
+                self.crm_label.setText(value.message)
+            else:
+                self.crm_label.setText("Карточка открыта в браузере.")
+        self.update_actions()
+
+    def warning_lines(self):
+        lines = [issue.reason for issue in self.report.review] if hasattr(self, "report") else []
+        if self.comparison:
+            lines.extend(f"{issue.title}: {issue.reason}" for issue in self.comparison.issues)
+        if self.class_view:
+            lines.extend(self.class_view.warnings)
+        return tuple(dict.fromkeys(lines))
+
+    def show_warnings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Предупреждения")
+        dialog.resize(780, 400)
+        layout = QVBoxLayout(dialog)
+        display = QPlainTextEdit("\n".join(self.warning_lines()))
+        display.setReadOnly(True)
+        layout.addWidget(display)
+        layout.addWidget(self.button("Закрыть", dialog.accept))
+        dialog.exec()
+
+    def edit_aliases(self):
+        path = self.crm_dir / "school-aliases.json"
+        aliases, names = load_school_aliases(path)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Сокращения школ")
+        layout = QVBoxLayout(dialog)
+        view = QTreeView()
+        view.setRootIsDecorated(False)
+        model = QStandardItemModel(view)
+        model.setHorizontalHeaderLabels(("Школа", "Сокращение в amoCRM"))
+        view.setModel(model)
+        view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(view)
+        dialog.resize(660, 350)
+
+        def refresh():
+            model.removeRows(0, model.rowCount())
+            for key, alias in sorted(aliases.items()):
+                model.appendRow((self.make_item(names.get(key, key), key), self.make_item(alias)))
+
+        def modify(action):
+            selected = view.currentIndex()
+            old = selected.siblingAtColumn(0).data(self.entry_role) if selected.isValid() and action != "add" else None
+            if action != "add" and not old:
+                return
+            updated, labels = aliases.copy(), names.copy()
+            if old:
+                updated.pop(old, None)
+                labels.pop(old, None)
+            if action != "remove":
+                school, ok = QInputDialog.getText(dialog, "Сокращения школ", "Название школы",
+                                                   text=names.get(old, old or ""))
+                if not ok:
+                    return
+                alias, ok = QInputDialog.getText(dialog, "Сокращения школ", "Сокращение в amoCRM",
+                                                  text=aliases.get(old, ""))
+                if not ok:
+                    return
+                key = normalize(school)
+                if not key or key == SCHOOL_NAMES_KEY or key in updated or not normalize(alias):
+                    QMessageBox.warning(dialog, "Сокращения школ", "Проверьте название и сокращение. Название должно быть уникальным.")
+                    return
+                updated[key], labels[key] = alias.strip(), school.strip()
+            elif QMessageBox.question(dialog, "Сокращения школ", f"Удалить сокращение для «{names.get(old, old)}»?") != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                save_school_aliases(path, updated, labels)
+            except OSError as error:
+                QMessageBox.warning(dialog, "Сокращения школ", str(error))
+                return
+            aliases.clear()
+            names.clear()
+            aliases.update(updated)
+            names.update(labels)
+            self.snapshot = None
+            self.comparison = None
+            self.saved = None
+            self.open_report_button.setEnabled(False)
+            self.crm_label.setText("Сокращения сохранены. Обновите amoCRM.")
+            self.select_group(self.schools.currentIndex(), QModelIndex())
+            refresh()
+
+        buttons = QHBoxLayout()
+        for title, action in (("Добавить", "add"), ("Изменить", "edit"), ("Удалить", "remove")):
+            buttons.addWidget(self.button(title, lambda _checked=False, key=action: modify(key)))
+        layout.addLayout(buttons)
+        refresh()
+        dialog.exec()
+
+    def show_comparison(self):
+        if self.comparison is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Сверка с должниками")
+        dialog.resize(1070, 520)
+        layout = QVBoxLayout(dialog)
+        view = QTreeView()
+        view.setRootIsDecorated(False)
+        model = QStandardItemModel(view)
+        model.setHorizontalHeaderLabels(("Имя в выгрузке", "Школа", "Оплата", "Карточка", "Сверка"))
+        view.setModel(model)
+        for column, width in enumerate((220, 180, 90, 260, 230)):
+            view.setColumnWidth(column, width)
+        layout.addWidget(view)
+
+        def refresh(row=0):
+            model.removeRows(0, model.rowCount())
+            for item in self.comparison.rows:
+                model.appendRow([self.make_item(value) for value in (item.payment.name, item.payment.school,
+                                money(item.payment.amount), item.deal.title if item.deal else "", item.status)])
+            view.setCurrentIndex(model.index(row, 0))
+
+        def choose_deal():
+            selected = view.currentIndex()
+            if not selected.isValid():
+                return
+            row = self.comparison.rows[selected.row()]
+            deals = self.snapshot.as_crm().deals
+            labels = [f"{deal.title} · {deal.deal_id}" for deal in deals]
+            if not labels:
+                return
+            choice, ok = QInputDialog.getItem(dialog, "Выберите карточку", "Сделка", labels, editable=False)
+            if not ok:
+                return
+            path = self.mapping_path()
+            mappings = load_mappings(path)
+            mappings[mapping_key(row.payment)] = deals[labels.index(choice)].deal_id
+            try:
+                save_mappings(path, mappings)
+            except OSError as error:
+                QMessageBox.warning(dialog, "Сверка", str(error))
+                return
+            self.recompute_crm()
+            refresh(selected.row())
+
+        def choose_person():
+            selected = view.currentIndex()
+            if not selected.isValid():
+                return
+            row = self.comparison.rows[selected.row()]
+            if row.deal is None or not row.deal.people:
+                return
+            person, ok = QInputDialog.getItem(dialog, "Подтвердить участника", "Участник",
+                                              list(dict.fromkeys(row.deal.people)), editable=False)
+            if ok:
+                self.confirmed[row.payment.order_id, row.deal.deal_id] = person
+                self.recompute_crm()
+                refresh(selected.row())
+
+        controls = QHBoxLayout()
+        controls.addWidget(self.button("Выбрать карточку…", choose_deal))
+        controls.addWidget(self.button("Подтвердить имя…", choose_person))
+        layout.addLayout(controls)
+        refresh()
+        dialog.exec()
+        self.saved = None
+        self.open_report_button.setEnabled(False)
         self.select_group(self.schools.currentIndex(), QModelIndex())
 
     def copy_debtors(self):
@@ -543,24 +906,48 @@ class Preview(QMainWindow):
             QMessageBox.warning(self, "Ошибка импорта", str(error))
             return
         self.source_path = path
+        self.payment_edits.clear()
+        self.roster_edits.clear()
+        self.confirmed.clear()
         self.refresh()
+        if self.browser_connected and self.crm_button.isEnabled():
+            self.connect_crm()
 
     def show_demo(self):
         self.source = self.source_path = None
+        self.demo_enabled = True
         self.refresh()
 
-    def refresh(self):
+    def refresh(self, *, preserve_crm=False):
+        selected = self.schools.currentIndex()
+        selection = (selected.parent().row(), selected.row()) if preserve_crm and selected.isValid() else None
+        self.current_class = None
         day = self.date.date().toPython()
         mode = self.current_mode
         for item, button in self.mode_buttons.items():
             button.setChecked(item is mode)
-        self.setWindowTitle(f"Оплаты по школам — {mode.label} — Qt")
-        report = demo_report(day, mode) if self.source is None else self.source.report(day, mode)
-        self.report = report
-        self.comparison = None
+        version = updater.VERSION if self.release_build() else "Qt"
+        self.setWindowTitle(f"Оплаты по школам — {mode.label} — {version}")
+        if self.source is not None:
+            report = self.source.report(day, mode)
+        else:
+            report = demo_report(day, mode) if self.demo_enabled else DailyReport(day, (), (), mode)
+        self.base_report = report
+        self.report = report = replace(report, schools=tuple(
+            replace(school, classes=tuple(
+                replace(group, payments=self.payment_edits.get(
+                    (mode, day, school.name, group.label), group.payments
+                )) for group in school.classes
+            )) for school in report.schools
+        ))
+        if not preserve_crm:
+            self.snapshot = None
+        self.recompute_crm()
         self.saved = None
-        self.crm_label.setText("Подключите или обновите amoCRM для сверки с должниками.")
-        self.file_label.setText(self.source_path.name if self.source_path else "Демонстрационные данные")
+        if self.snapshot is None:
+            self.crm_label.setText("Подключите или обновите amoCRM для сверки с должниками.")
+        self.file_label.setText(self.source_path.name if self.source_path else
+                                "Демонстрационные данные" if self.demo_enabled else "Файл Excel не выбран")
         self.footer.setText(f"Оплат: {report.count}  ·  {money(report.total)}")
         self.export.setEnabled(self.source is not None)
         self.open_report_button.setEnabled(False)
@@ -589,7 +976,15 @@ class Preview(QMainWindow):
         first = self.groups.index(0, 0)
         if first.isValid():
             self.schools.expand(first)
+            if selection is not None:
+                parent, row = selection
+                index = self.groups.index(row, 0, self.groups.index(parent, 0)) if parent >= 0 else self.groups.index(row, 0)
+                if index.isValid():
+                    first = index
+                    if index.parent().isValid():
+                        self.schools.expand(index.parent())
             self.schools.setCurrentIndex(first)
+            self.select_group(first, QModelIndex())
         else:
             self.select_group(QModelIndex(), QModelIndex())
 
@@ -611,22 +1006,23 @@ class Preview(QMainWindow):
             matches = {row.payment.order_id: row for row in self.comparison.rows}
         self.payments.set_rows(rows, {payment.order_id: matches[payment.order_id].status
                                       for payment in rows if payment.order_id in matches})
+        self.current_class = (index.parent().data(self.entry_role), group) if isinstance(group, ClassPayments) else None
         self.class_view = None
-        if isinstance(group, ClassPayments) and self.comparison is not None:
+        if self.current_class is not None:
             matched_rows = tuple(matches[payment.order_id] for payment in rows if payment.order_id in matches)
-            deals = {row.deal.deal_id for row in matched_rows if row.deal is not None}
-            if len(deals) == 1:
-                self.class_view = class_reconciliation(matched_rows, mode=self.current_mode)
+            self.class_view = self.class_result(group, matched_rows)
         self.debt_model.removeRows(0, self.debt_model.rowCount())
-        self.copy_debt.setEnabled(self.class_view is not None and self.class_view.can_copy)
         if self.class_view:
             for person in self.class_view.debtors:
                 self.debt_model.appendRow(self.make_item(person))
             self.rosters[0].setPlainText("\n".join(self.class_view.order_people))
-            self.rosters[1].setPlainText("\n\n".join(self.class_view.deal.debt_notes) if self.class_view.deal else "")
+            deal = self.class_view.deal
+            raw = self.roster_edits.get((self.list_key(deal), "raw"))
+            self.rosters[1].setPlainText(raw if raw is not None else "\n\n".join(deal.debt_notes) if deal else "")
         else:
             for roster in self.rosters:
                 roster.clear()
+        self.update_actions()
         if group is None:
             self.class_title.setText("Выберите школу или класс")
             self.class_info.clear()
@@ -637,9 +1033,67 @@ class Preview(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    window = Preview()
-    app.aboutToQuit.connect(window.shutdown)
-    window.show()
+    release = Preview.release_build()
+    launch = os.environ.pop(updater.LAUNCH_ENV, None) if release else None
+    replacement = os.environ.pop(updater.REPLACE_ENV, None) if release else None
+    if launch and not Path(launch).is_dir():
+        return 1
+    window = None
+    initial = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+
+    def open_window():
+        nonlocal window
+        window = Preview()
+        app.aboutToQuit.connect(window.shutdown)
+        if launch:
+            if not updater.confirm_start(Path(launch)):
+                QTimer.singleShot(0, app.quit)
+                return
+            if replacement:
+                Thread(target=updater.replace_launcher, args=(Path(sys.executable), replacement)).start()
+        window.show()
+        if initial is not None:
+            window.load_file(initial)
+
+    if release and not launch:
+        status = QDialog()
+        status.setWindowTitle("Оплаты по школам")
+        status.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        status.setFixedSize(390, 100)
+        layout = QVBoxLayout(status)
+        label = QLabel("Проверяю обновления…")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(label)
+        messages = SimpleQueue()
+        pool = ThreadPoolExecutor(max_workers=1)
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        result = pool.submit(updater.select_version, local / "Oplati" / "updates", sys.argv[1:],
+                             messages.put, Path(sys.executable))
+        pool.shutdown(wait=False)
+
+        def poll():
+            try:
+                while True:
+                    label.setText(messages.get_nowait())
+            except Empty:
+                pass
+            if not result.done():
+                QTimer.singleShot(100, poll)
+                return
+            try:
+                started = result.result()
+            except OSError:
+                started = False
+            if started:
+                app.quit()
+            else:
+                open_window()
+                status.close()
+
+        status.show()
+        QTimer.singleShot(100, poll)
+    else:
+        open_window()
     return app.exec()
 
 
