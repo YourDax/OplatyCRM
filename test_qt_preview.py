@@ -141,6 +141,21 @@ class QtMigrationTests(unittest.TestCase):
         self.assertEqual(window.comparison.rows[0].status, "Подтверждено менеджером")
         self.assertEqual(window.class_view.debtors, ("Иванов Иван",))
 
+    def test_quick_school_alias_can_be_saved_and_cleared_inline(self):
+        window = self.window
+        path = window.crm_dir / "school-aliases.json"
+        self.assertFalse(window.quick_alias_row.isHidden())
+        window.quick_alias.setText("Ш_10")
+        self.assertEqual(window.quick_alias_status.text(), "Не сохранено")
+        window.quick_alias_save.click()
+        self.assertEqual(load_school_aliases(path)[0]["школа 1002"], "Ш_10")
+        self.assertEqual(window.quick_alias_status.text(), "✓ Сохранено")
+        window.quick_alias.clear()
+        self.assertEqual(window.quick_alias_status.text(), "Не сохранено")
+        window.quick_alias_save.click()
+        self.assertNotIn("школа 1002", load_school_aliases(path)[0])
+        self.assertEqual(window.quick_alias_status.text(), "Сокращение удалено")
+
     def test_custom_tariffs_apply_to_import_hints_and_export(self):
         window = self.window
         self.fixture.source([

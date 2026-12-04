@@ -255,6 +255,23 @@ class Preview(QMainWindow, QtEditing):
         self.class_info.setObjectName("muted")
         workspace_layout.addWidget(self.class_title)
         workspace_layout.addWidget(self.class_info)
+        self.quick_alias_row = QWidget()
+        quick_alias_layout = QHBoxLayout(self.quick_alias_row)
+        quick_alias_layout.setContentsMargins(0, 0, 0, 4)
+        quick_alias_layout.addWidget(QLabel("Сокращение в amoCRM"))
+        self.quick_alias = QLineEdit()
+        self.quick_alias.setPlaceholderText("Например, Щ_24")
+        self.quick_alias.textChanged.connect(self.update_quick_alias_status)
+        self.quick_alias.returnPressed.connect(self.save_quick_alias)
+        quick_alias_layout.addWidget(self.quick_alias)
+        self.quick_alias_save = self.button("Сохранить", self.save_quick_alias)
+        quick_alias_layout.addWidget(self.quick_alias_save)
+        self.quick_alias_status = QLabel()
+        self.quick_alias_status.setObjectName("muted")
+        quick_alias_layout.addWidget(self.quick_alias_status)
+        workspace_layout.addWidget(self.quick_alias_row)
+        self.quick_alias_row.hide()
+        self.quick_alias_school = None
         tabs = QTabWidget()
         workspace_layout.addWidget(tabs, 1)
         comparison = QSplitter()
@@ -851,6 +868,47 @@ class Preview(QMainWindow, QtEditing):
         refresh()
         dialog.exec()
 
+    def save_quick_alias(self):
+        if not self.quick_alias_school:
+            return
+        path = self.crm_dir / "school-aliases.json"
+        aliases, names = load_school_aliases(path)
+        key = normalize(self.quick_alias_school)
+        alias = self.quick_alias.text().strip()
+        if aliases.get(key, "") == alias:
+            self.quick_alias_status.setText("✓ Сохранено" if alias else "")
+            return
+        if alias:
+            aliases[key] = alias
+            names[key] = self.quick_alias_school
+        else:
+            aliases.pop(key, None)
+            names.pop(key, None)
+        try:
+            save_school_aliases(path, aliases, names)
+        except OSError as error:
+            QMessageBox.warning(self, "Сокращение школы", str(error))
+            return
+        self.snapshot = None
+        self.comparison = None
+        self.saved = None
+        self.open_report_button.setEnabled(False)
+        self.quick_alias_status.setText("✓ Сохранено" if alias else "Сокращение удалено")
+        self.crm_label.setText("Сокращение сохранено. Обновите amoCRM.")
+        self.update_actions()
+
+    def update_quick_alias_status(self, *_):
+        if not self.quick_alias_school:
+            self.quick_alias_status.clear()
+            return
+        aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
+        saved = aliases.get(normalize(self.quick_alias_school), "")
+        current = self.quick_alias.text().strip()
+        if current != saved:
+            self.quick_alias_status.setText("Не сохранено")
+        else:
+            self.quick_alias_status.setText("✓ Сохранено" if saved else "")
+
     def show_comparison(self):
         if self.comparison is None:
             return
@@ -1131,6 +1189,14 @@ class Preview(QMainWindow, QtEditing):
 
     def select_group(self, index, _previous):
         group = index.siblingAtColumn(0).data(self.entry_role)
+        school = group if isinstance(group, SchoolPayments) else index.parent().data(self.entry_role)
+        self.quick_alias_school = school.name if isinstance(school, SchoolPayments) else None
+        self.quick_alias_row.setVisible(self.quick_alias_school is not None)
+        if self.quick_alias_school:
+            aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
+            alias = aliases.get(normalize(self.quick_alias_school), "")
+            self.quick_alias.setText(alias)
+            self.quick_alias_status.setText("✓ Сохранено" if alias else "")
         if isinstance(group, SchoolPayments):
             rows = tuple(payment for item in group.classes for payment in item.payments)
         else:
