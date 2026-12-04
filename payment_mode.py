@@ -6,7 +6,7 @@ from tempfile import NamedTemporaryFile
 
 class PaymentMode(Enum):
     NEW_YEAR = ("new-year", "НГ", (1300, 1400, 1500, 1600), "половины и целые кратные тарифам")
-    VIGNETTES = ("vignettes", "Виньетки", (1290, 1390, 1490, 1890), "любое число половин тарифа")
+    VIGNETTES = ("vignettes", "Виньетки", (1290, 1390, 1490, 1890), "половины тарифа, целые кратные и их сочетания")
 
     def __init__(self, key, label, tariffs, amount_rule):
         self.key = key
