@@ -101,6 +101,51 @@ class QtMigrationTests(unittest.TestCase):
             window.export_file()
         self.assertTrue(destination.is_file())
 
+    def test_crm_skips_saved_progress_and_uses_cache_on_first_pass(self):
+        window = self.window
+        path = self.fixture.source([
+            payment_row("processed-school", **{"школа": "Школа 1001", "класс": "1", "Класс_буква": "А"}),
+            payment_row("processed-class", **{"школа": "Школа 1002", "класс": "1", "Класс_буква": "Б"}),
+            payment_row("pending", **{"школа": "Школа 1002", "класс": "2", "Класс_буква": "А"}),
+        ])
+        window.load_file(path)
+        self.wait_for(window.open_file)
+        school, partial = window.report.schools
+        marked = {window.progress_key(school, school.classes[0]), window.progress_key(partial, partial.classes[0])}
+        window.progress().set_marked(window.report.day, marked, True)
+        window.refresh()
+        window.browser_connected = True
+        orders = lambda report: [payment.order_id for school in report.schools
+                                 for group in school.classes for payment in group.payments]
+        with patch.object(window.browser, "open") as start, patch.object(
+            window.browser, "search", return_value=CrmSnapshot(())
+        ) as search:
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+            self.assertEqual(orders(search.call_args.args[0]), ["pending"])
+            self.assertFalse(search.call_args.kwargs["refresh"])
+            self.assertEqual([row.payment.order_id for row in window.comparison.rows], ["pending"])
+            self.assertCountEqual(orders(window.report), ["processed-school", "processed-class", "pending"])
+            self.assertEqual(window.payments.index(0, 3).data(), "Обработано")
+            workbook = create_workbook(window.report, window.comparison)
+            self.assertTrue(any("Школа 1001" in row for row in workbook.worksheets[0].values))
+
+            second_school = window.groups.index(1, 0)
+            window.toggle_progress(window.groups.index(1, 2, second_school))
+            window.connect_crm()
+            self.assertIn("Все школы и классы обработаны", window.crm_label.text())
+            start.assert_called_once()
+            search.assert_called_once()
+
+            window.toggle_progress(window.groups.index(0, 2, second_school))
+            self.assertIn("Есть необработанные классы", window.crm_label.text())
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+            self.assertEqual(orders(search.call_args.args[0]), ["processed-class"])
+            window.crm_button.click()
+            self.wait_for(window.crm_button)
+            self.assertTrue(search.call_args.kwargs["refresh"])
+
     def test_manual_roster_can_be_pasted_and_edited(self):
         window = self.window
         text = "1. Иванов Иван\n2. Сидорова Анна\nДолг:\n1. Иванов Иван\n2. Сидорова Анна"

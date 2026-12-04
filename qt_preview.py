@@ -104,7 +104,9 @@ class PaymentsTable(QAbstractTableModel):
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         quantity = "" if row.quantity is None else str(row.quantity).replace(".", ",")
-        return (row.name, money(row.amount), quantity, "Проверить" if review or tariff_review else status)[index.column()]
+        if status != "Обработано" and (review or tariff_review):
+            status = "Проверить"
+        return (row.name, money(row.amount), quantity, status)[index.column()]
 
 
 def money(amount):
@@ -161,6 +163,7 @@ class Preview(QMainWindow, QtEditing):
         self.crm_finished.connect(self.finish_crm, Qt.ConnectionType.QueuedConnection)
         self.crm_action_finished.connect(self.finish_crm_action, Qt.ConnectionType.QueuedConnection)
         self.snapshot = None
+        self.crm_excluded = frozenset()
         self.comparison = None
         self.class_view = None
         self.current_class = None
@@ -234,7 +237,7 @@ class Preview(QMainWindow, QtEditing):
         self.yesterday = self.button("Вчера", lambda: self.date.setDate(QDate.currentDate().addDays(-1)))
         self.export = self.button("Сохранить Excel…", self.export_file)
         self.open_report_button = self.button("Открыть отчёт", self.open_saved_report)
-        self.crm_button = self.button("Подключить amoCRM…", self.connect_crm)
+        self.crm_button = self.button("Подключить amoCRM…", lambda: self.connect_crm())
         self.crm_label = QLabel("Подключите amoCRM для сверки с должниками.")
         self.crm_label.setObjectName("muted")
         self.crm_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -446,7 +449,7 @@ class Preview(QMainWindow, QtEditing):
         self.current_mode = mode
         self.refresh()
         if self.browser_connected and self.crm_button.isEnabled() and self.source is not None:
-            self.connect_crm()
+            self.connect_crm(manual=False)
 
     def apply_appearance(self):
         palette = self.appearance.palette
@@ -664,7 +667,7 @@ class Preview(QMainWindow, QtEditing):
             if active_changed:
                 self.refresh(preserve_crm=True)
                 if self.browser_connected and self.crm_button.isEnabled() and self.source is not None:
-                    self.connect_crm()
+                    self.connect_crm(manual=False)
             dialog.accept()
 
         buttons = self.dialog_buttons(dialog, form)
@@ -738,29 +741,44 @@ class Preview(QMainWindow, QtEditing):
         self.crm_label.setText(text)
         self.crm_label.setToolTip(text)
 
-    def connect_crm(self):
+    def report_for_crm(self, excluded):
+        schools = []
+        for school in self.report.schools:
+            groups = tuple(group for group in school.classes if self.progress_key(school, group) not in excluded)
+            if groups:
+                schools.append(replace(school, classes=groups))
+        return replace(self.report, schools=tuple(schools))
+
+    def connect_crm(self, *, manual=True):
         if self.crm_refresh is not None or self.crm_draft:
+            return
+        excluded = frozenset(self.marked)
+        report = self.report_for_crm(excluded) if self.source is not None else None
+        if report is not None and self.report.schools and not report.schools:
+            self.snapshot = None
+            self.recompute_crm()
+            self.set_crm_status("Все школы и классы обработаны.")
+            self.select_group(self.schools.currentIndex(), QModelIndex())
             return
         cancel = self.crm_refresh = Event()
         scope = self.crm_refresh_scope = self.crm_scope()
-        report = self.report if self.source is not None else None
+        full_search = manual and self.snapshot is not None
         mode = self.current_mode
         mappings = load_mappings(mode.data_path(self.crm_dir / "crm-mappings.json"))
         aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
         cache_path = mode.data_path(self.crm_dir / "crm-deal-cache.json")
         cached = load_mappings(cache_path)
-        connected = self.browser_connected
         self.set_crm_status("Обновляем карточки amoCRM… Вы можете продолжать сверку.")
         self.update_actions()
 
         def load():
             if cancel.is_set():
                 raise CrmRefreshCancelled()
-            self.browser.open(keep_view=bool(report and report.count and connected))
+            self.browser.open(keep_view=bool(report and report.count))
             if report is None or not report.count:
                 return None
             with self.browser.background_search(cancel, self.service_deal_request):
-                snapshot = self.browser.search(report, mappings, aliases, cached_deals=cached, refresh=connected)
+                snapshot = self.browser.search(report, mappings, aliases, cached_deals=cached, refresh=full_search)
             if cancel.is_set():
                 raise CrmRefreshCancelled()
             if snapshot.cache_updates and self.release_build():
@@ -776,7 +794,9 @@ class Preview(QMainWindow, QtEditing):
             return snapshot
 
         future = self.crm_pool.submit(load)
-        future.add_done_callback(lambda completed: self.crm_finished.emit((scope, cancel, mappings, aliases, completed)))
+        future.add_done_callback(lambda completed: self.crm_finished.emit((
+            scope, cancel, mappings, aliases, excluded, completed,
+        )))
 
     def cancel_crm(self):
         if self.crm_refresh is not None:
@@ -785,7 +805,7 @@ class Preview(QMainWindow, QtEditing):
             self.update_actions()
 
     def finish_crm(self, result):
-        scope, cancel, mappings, aliases, future = result
+        scope, cancel, mappings, aliases, excluded, future = result
         self.crm_refresh = self.crm_refresh_scope = None
         self.crm_button.setText("Обновить amoCRM")
         try:
@@ -806,6 +826,7 @@ class Preview(QMainWindow, QtEditing):
                 message = "Войдите в открытом браузере, загрузите Excel и обновите amoCRM."
             else:
                 self.snapshot = snapshot
+                self.crm_excluded = excluded
                 self.recompute_crm()
                 message = f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}"
                 self.select_group(self.schools.currentIndex(), QModelIndex())
@@ -826,10 +847,11 @@ class Preview(QMainWindow, QtEditing):
         if self.snapshot is None:
             return
         crm = self.snapshot.as_crm()
+        report = self.report_for_crm(self.crm_excluded)
         aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
         mappings = load_mappings(self.mapping_path())
         if any(key[2] == "class" for key, _section in self.roster_edits):
-            original = reconcile(self.report, crm, mappings, require_saved_mapping=True, school_aliases=aliases)
+            original = reconcile(report, crm, mappings, require_saved_mapping=True, school_aliases=aliases)
             by_class = {}
             for row in original.rows:
                 if row.deal is not None:
@@ -843,7 +865,7 @@ class Preview(QMainWindow, QtEditing):
                     if (source, section) in self.roster_edits:
                         self.roster_edits.setdefault((target, section), self.roster_edits.pop((source, section)))
         crm = replace(crm, deals=tuple(self.apply_roster_edits(deal, self.list_key(deal)) for deal in crm.deals))
-        result = reconcile(self.report, crm, mappings, require_saved_mapping=True, school_aliases=aliases)
+        result = reconcile(report, crm, mappings, require_saved_mapping=True, school_aliases=aliases)
         rows = []
         for row in result.rows:
             person = self.confirmed.get((row.payment.order_id, row.deal.deal_id)) if row.deal else None
@@ -1247,6 +1269,9 @@ class Preview(QMainWindow, QtEditing):
             return
         self.marked = self.marked | keys if mark else self.marked - keys
         self.update_progress(self.groups.itemFromIndex(school_index), school)
+        if not mark and self.snapshot is None and self.crm_refresh is None:
+            self.set_crm_status("Есть необработанные классы. Запустите сверку amoCRM.")
+        self.select_group(self.schools.currentIndex(), QModelIndex())
 
     def update_progress(self, node, school):
         total = 0
@@ -1300,7 +1325,7 @@ class Preview(QMainWindow, QtEditing):
         self.confirmed.clear()
         self.refresh()
         if self.browser_connected and self.crm_button.isEnabled():
-            self.connect_crm()
+            self.connect_crm(manual=False)
 
     def show_demo(self):
         self.source = self.source_path = None
@@ -1427,6 +1452,13 @@ class Preview(QMainWindow, QtEditing):
                        {row.payment.order_id: row.status for row in matched_rows})
         statuses = dict.fromkeys((payment.order_id for payment in rows), "Ожидает сверки")
         statuses.update((row.payment.order_id, row.status) for row in matched_rows)
+        if isinstance(school, SchoolPayments):
+            groups = school.classes if isinstance(group, SchoolPayments) else (group,)
+            for item in groups:
+                if self.progress_key(school, item) in self.marked:
+                    for payment in item.payments:
+                        statuses[payment.order_id] = "Обработано"
+                        reviews.pop(payment.order_id, None)
         self.payments.set_rows(rows, statuses, reviews)
         self.debt_model.removeRows(0, self.debt_model.rowCount())
         if self.class_view and (self.class_view.can_copy or self.class_view.debtors):

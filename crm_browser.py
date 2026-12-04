@@ -301,6 +301,9 @@ class BrowserCrm:
             raise CrmHttpError(response.status)
 
     def request(self, path):
+        return self.response_data(self.request_many((path,))[0])
+
+    def request_many(self, paths):
         self.check_stop()
         if self.page is None or self.page.is_closed():
             raise CrmError("Окно amoCRM закрыто. Подключитесь снова.")
@@ -308,26 +311,45 @@ class BrowserCrm:
         origin_url = urlsplit(self.origin)
         if (page_url.scheme, page_url.netloc) != (origin_url.scheme, origin_url.netloc):
             raise CrmError("Войдите в рабочий аккаунт amoCRM в открытом браузере.")
-        result = self.page.evaluate("""async (path) => {
+        return self.page.evaluate("""async (paths) => {
             const headers = {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
-            const response = await fetch(path, {headers, credentials: 'same-origin',
-                signal: AbortSignal.timeout(12000)});
-            if (response.status === 204) return [204, null];
-            const contentType = response.headers.get('Content-Type') || '';
-            return [response.status, contentType.includes('json') ? await response.json() : null];
-        }""", path)
+            return Promise.all(paths.map(async path => {
+                try {
+                    const response = await fetch(path, {headers, credentials: 'same-origin',
+                        signal: AbortSignal.timeout(12000)});
+                    if (response.status === 204) return [204, null];
+                    const contentType = response.headers.get('Content-Type') || '';
+                    return [response.status, contentType.includes('json') ? await response.json() : null];
+                } catch {
+                    return [null, null];
+                }
+            }));
+        }""", paths)
+
+    @staticmethod
+    def response_data(result):
         status, data = result
+        if status is None:
+            raise CrmError("Не удалось получить ответ amoCRM. Повторите обновление.")
         if status >= 400:
             raise CrmHttpError(status)
         if status != 204 and not isinstance(data, dict):
             raise CrmError("Нет доступа к данным через браузерную сессию. Проверьте вход в amoCRM.")
         return data
 
-    def pages(self, path, key, **params):
+    @staticmethod
+    def page_path(path, page_number, params):
+        query = urlencode({**params, "page": page_number, "limit": 250})
+        return f"{path}?{query}"
+
+    def pages(self, path, key, *, first_response=None, **params):
         page_number = 1
         while True:
-            query = urlencode({**params, "page": page_number, "limit": 250})
-            data = self.request(f"{path}?{query}")
+            if page_number == 1 and first_response is not None:
+                self.check_stop()
+                data = self.response_data(first_response)
+            else:
+                data = self.request(self.page_path(path, page_number, params))
             if data is None:
                 return
             embedded = data.get("_embedded", {}).get(key)
@@ -371,16 +393,29 @@ class BrowserCrm:
         raise CrmModeMismatch(f"Для режима «{mode.label}» нужна сделка в Воронке (ФМ) {rule}.")
 
     def read_card(self, id_, *, opened=False, mode=PaymentMode.NEW_YEAR):
+        scanning = self._scan_page is not None and self.page is self._scan_page
         if not self.pipeline_id:
             self.open_pipeline()
             opened = False
         if not opened:
-            self.navigate(f"/leads/detail/{id_}")
+            if scanning:
+                self.navigate(f"/leads/detail/{id_}", wait_until="commit")
+            else:
+                self.navigate(f"/leads/detail/{id_}")
         if card_id(self.page.url, self.origin) != id_:
             raise CrmError("amoCRM не открыла выбранную карточку.")
         lead = self.matching_lead(id_, mode)
+        notes_path = f"/api/v4/leads/{id_}/notes"
+        tasks_path = "/api/v4/tasks"
+        task_filters = {"filter[entity_type]": "leads", "filter[entity_id]": id_}
+        notes_page = task_page = None
+        if scanning:
+            notes_page, task_page = self.request_many((
+                self.page_path(notes_path, 1, {}),
+                self.page_path(tasks_path, 1, task_filters),
+            ))
         notes = {}
-        for data in self.pages(f"/api/v4/leads/{id_}/notes", "notes"):
+        for data in self.pages(notes_path, "notes", first_response=notes_page):
             if str(data.get("entity_id")) != id_:
                 raise CrmError("amoCRM вернула примечание другой карточки.")
             if data.get("note_type") == "common":
@@ -392,16 +427,15 @@ class BrowserCrm:
                     raise CrmError("Лента карточки изменилась во время чтения. Обновите сверку.")
                 notes[note.id] = note
         grade = deal_key(lead["name"])[1]
-        lists, source_error = self.read_other_lists(id_, grade)
+        tasks = self.pages(tasks_path, "tasks", first_response=task_page, **task_filters)
+        lists, source_error = self.read_other_lists(id_, grade, tasks)
         return Card(id_, lead["name"], tuple(sorted(notes.values(), key=lambda note: note.id)),
                     other_lists=lists, source_error=source_error)
 
-    def read_other_lists(self, id_, grade):
+    def read_other_lists(self, id_, grade, tasks):
         lists = set()
         errors = []
         try:
-            tasks = self.pages("/api/v4/tasks", "tasks",
-                               **{"filter[entity_type]": "leads", "filter[entity_id]": id_})
             for task in tasks:
                 if str(task.get("entity_id")) != id_ or task.get("entity_type") != "leads":
                     continue
