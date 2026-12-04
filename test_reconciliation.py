@@ -171,6 +171,9 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(view.debtors, ("Петров Пётр", "Орлов Олег", "Волков Антон", "Волков Павел"))
         self.assertEqual(len(view.warnings), 4)
         self.assertTrue(any("несколько строк списка или оплат" in warning for warning in view.warnings))
+        reviewed_ids = dict(view.payment_reviews)
+        self.assertEqual({row.payment.name for row in rows if row.payment.order_id in reviewed_ids},
+                         {"Петров Пётр", "Орлов Олег", "Антон Волков", "Волков Антон", "Волков"})
         self.assertIsNone(rows[0].payment.quantity)
 
         legacy = Payment(SCHOOL, "3", "Г", "Иванов Иван", 1400, None, "legacy-unknown")

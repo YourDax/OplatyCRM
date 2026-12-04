@@ -107,7 +107,7 @@ class QtEditing:
             return
         deal = self.class_view.deal if self.class_view else None
         key = self.list_key(deal)
-        titles = {"paste": "Вставить заказ и долг", "order": "Список на заказ",
+        titles = {"paste": "Вставить заказ и долг", "debt": "Вставить должников", "order": "Список на заказ",
                   "raw": "Долг из amoCRM", "result": "Должники после сверки"}
         text = self.rosters[0].toPlainText() if section == "order" else ""
         if section == "raw":
@@ -120,6 +120,8 @@ class QtEditing:
         layout = QVBoxLayout(dialog)
         if section == "paste":
             layout.addWidget(QLabel("Вставьте участников заказа, строку «Долг:» и список должников."))
+        elif section == "debt":
+            layout.addWidget(QLabel("Вставьте по одному должнику на строку или напишите «Долг: нет»."))
         editor = QPlainTextEdit(text)
         layout.addWidget(editor)
 
@@ -134,6 +136,12 @@ class QtEditing:
                 self.roster_edits[key, "order"] = order
                 self.roster_edits[key, "raw"] = debt
                 self.roster_edits.pop((key, "result"), None)
+            elif section == "debt":
+                if not parse_pasted_people(raw).people and normalize(raw).rstrip(" .") != "долг: нет":
+                    QMessageBox.warning(dialog, "Должники", "Вставьте имена должников или напишите «Долг: нет».")
+                    return
+                self.roster_edits[key, "raw"] = raw
+                self.roster_edits.pop((key, "result"), None)
             elif section == "order":
                 self.roster_edits[key, section] = parse_pasted_people(raw)
             elif section == "raw":
@@ -145,11 +153,17 @@ class QtEditing:
 
         buttons = self.dialog_buttons(dialog, layout)
         buttons.accepted.connect(save)
-        if section != "paste" and (key, section) in self.roster_edits:
+        if section not in ("paste", "debt") and (key, section) in self.roster_edits:
             reset = buttons.addButton("Восстановить", QDialogButtonBox.ButtonRole.ResetRole)
             reset.clicked.connect(lambda: (self.roster_edits.pop((key, section), None), dialog.accept()))
         if dialog.exec():
-            self.refresh(preserve_crm=True)
+            self.refresh_roster_view()
+
+    def refresh_roster_view(self):
+        self.recompute_crm()
+        self.saved = None
+        self.open_report_button.setEnabled(False)
+        self.select_group(self.schools.currentIndex(), None)
 
     def apply_roster_edits(self, deal, key):
         order = self.roster_edits.get((key, "order"))
@@ -173,7 +187,7 @@ class QtEditing:
             deal = self.apply_roster_edits(Deal("", group.label, "", class_key(group.label), "", ()), key)
             matched_rows = tuple(match_payment(payment, (deal,)) for payment in group.payments)
         if deal is None:
-            return None
+            return None, matched_rows
         view = class_reconciliation(matched_rows, deal, mode=self.current_mode, tariffs=self.report.tariffs)
         manual = self.roster_edits.get((key, "result"))
         if manual is not None:
@@ -181,7 +195,7 @@ class QtEditing:
             new_credits = {normalize(person) for person in view.credited} - previous_credits
             view = replace(view, debtors=tuple(person for person in names if normalize(person) not in new_credits),
                            can_copy=True)
-        return view
+        return view, matched_rows
 
     def remove_debtors(self):
         if self.class_view is None:
@@ -191,4 +205,4 @@ class QtEditing:
             names = tuple(person for index, person in enumerate(self.class_view.debtors) if index not in deleted)
             credited = frozenset(normalize(person) for person in self.class_view.credited)
             self.roster_edits[self.list_key(self.class_view.deal), "result"] = names, credited
-            self.refresh(preserve_crm=True)
+            self.refresh_roster_view()

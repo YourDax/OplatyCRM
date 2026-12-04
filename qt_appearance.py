@@ -1,6 +1,6 @@
 from math import cos, sin, tau
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QFrame, QTreeView
 
@@ -97,6 +97,16 @@ class HolidayHeader(QFrame, HolidayBackground):
 
 
 class SchoolsTree(QTreeView, HolidayBackground):
+    progress_requested = Signal(object)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and self.currentIndex().isValid():
+            if not event.isAutoRepeat():
+                self.progress_requested.emit(self.currentIndex().siblingAtColumn(2))
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def paintEvent(self, event):
         super().paintEvent(event)
         if self.model() is not None and not self.model().rowCount():

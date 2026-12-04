@@ -1,11 +1,13 @@
 import os
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 try:
     from PySide6.QtCore import QDate, Qt, QTimer
     from PySide6.QtGui import QPalette
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton
 except ModuleNotFoundError as error:
     if error.name != "PySide6":
@@ -110,6 +112,103 @@ class QtMigrationTests(unittest.TestCase):
         window.edit_debt.click()
         self.assertEqual(window.class_view.debtors, ("Смирнова Мария",))
 
+    def test_debt_only_paste_counts_and_marks_uncredited_payments(self):
+        window = self.window
+        self.assertEqual(window.debt_summary.text(), "Список не найден")
+        status = lambda: window.payments.index(0, 3).data()
+        self.assertEqual(status(), "Ожидает сверки")
+
+        text = "1. Петров Пётр\n2. Сидорова Анна"
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, (text,)))
+        window.paste_debt.click()
+        self.assertEqual(window.class_view.debtors, ("Петров Пётр", "Сидорова Анна"))
+        self.assertEqual(window.debt_title.text(), "Должники после сверки · 2")
+        self.assertEqual(status(), "Проверить")
+        self.assertTrue(window.payments.index(0, 3).data(Qt.ItemDataRole.ToolTipRole))
+        self.assertIsNotNone(window.payments.index(0, 0).data(Qt.ItemDataRole.BackgroundRole))
+        self.assertIsNone(window.debt_model.index(0, 0).data(Qt.ItemDataRole.BackgroundRole))
+
+        card = Card("1", "НГ 1б 1002", (Note("10", "Долг: нет", 1),))
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=CrmSnapshot((card,))):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        self.assertEqual(window.selected_crm_card(), card)
+        self.assertEqual(window.class_view.debtors, ("Петров Пётр", "Сидорова Анна"))
+
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("Иванов Иван",)))
+        window.paste_debt.click()
+        self.assertEqual(window.debt_title.text(), "Должники после сверки · 0")
+        self.assertNotEqual(status(), "Проверить")
+        self.assertIsNone(window.payments.index(0, 0).data(Qt.ItemDataRole.BackgroundRole))
+        window.copy_debt.click()
+        self.assertEqual(self.app.clipboard().text(), "Долг: нет")
+        self.assertIn("скопирован", window.statusBar().currentMessage())
+
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("Долг: нет",)))
+        window.paste_debt.click()
+        self.assertEqual(window.debt_title.text(), "Должники после сверки · 0")
+        self.assertTrue(window.copy_debt.isEnabled())
+
+    def test_progress_cells_show_outlines_and_toggle_by_mouse_and_keyboard(self):
+        window = self.window
+        school = window.groups.index(0, 0)
+        index = window.groups.index(0, 2, school)
+        role = Qt.ItemDataRole.CheckStateRole
+        self.assertEqual(index.data(role), Qt.CheckState.Unchecked.value)
+        QTest.mouseClick(window.schools.viewport(), Qt.MouseButton.LeftButton, pos=window.schools.visualRect(index).center())
+        self.assertEqual(index.data(role), Qt.CheckState.Checked.value)
+        self.assertEqual(school.siblingAtColumn(2).data(role), Qt.CheckState.Checked.value)
+        QTest.keyClick(window.schools, Qt.Key.Key_Space)
+        self.assertEqual(index.data(role), Qt.CheckState.Unchecked.value)
+        self.assertFalse(window.progress().marked(window.report.day))
+
+    def test_refresh_keeps_local_actions_and_opens_known_deal_before_completion(self):
+        window = self.window
+        previous = CrmSnapshot((Card("1", "НГ 1б 1002", (Note("10", "Долг: нет", 1),)),))
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=previous):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        started = Event()
+        checkpoint = Event()
+        opened = Event()
+        release = Event()
+
+        def slow_search(*_args, **_kwargs):
+            started.set()
+            if checkpoint.wait(3):
+                window.service_deal_request()
+            release.wait(3)
+            return CrmSnapshot(())
+
+        window.resize(980, 590)
+        with (patch.object(window.browser, "open"), patch.object(window.browser, "search", side_effect=slow_search),
+              patch.object(window.browser, "show_known_card", side_effect=lambda _id: opened.set()) as show):
+            window.connect_crm()
+            try:
+                self.assertTrue(started.wait(3))
+                self.app.processEvents()
+                self.assertEqual((window.width(), window.height()), (980, 590))
+                self.assertTrue(window.payment_buttons[0].isEnabled())
+                self.assertTrue(window.paste_debt.isEnabled())
+                self.assertTrue(window.copy_debt.isEnabled())
+                self.assertTrue(window.open_deal.isEnabled())
+                self.assertFalse(window.write_debt_button.isEnabled())
+                QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("Петров Пётр",)))
+                window.paste_debt.click()
+                self.assertEqual(window.class_view.debtors, ("Петров Пётр",))
+                window.open_deal.click()
+                checkpoint.set()
+                self.assertTrue(opened.wait(3))
+                show.assert_called_once_with("1")
+                window.cancel_crm_button.click()
+            finally:
+                checkpoint.set()
+                release.set()
+            self.wait_for(window.crm_button)
+        self.assertIs(window.snapshot, previous)
+        self.assertIn("отменено", window.crm_label.text())
+        self.assertTrue(window.write_debt_button.isEnabled())
+
     def test_school_alias_and_manual_mapping_dialogs(self):
         window = self.window
 
@@ -213,10 +312,10 @@ class QtMigrationTests(unittest.TestCase):
             window.connect_crm()
             self.wait_for(window.crm_button)
         self.assertEqual(window.class_view.debtors, ("Сидорова Анна",))
-        with patch.object(window.browser, "open_matching_card") as open_card:
+        with patch.object(window.browser, "show_known_card") as open_card:
             window.open_deal.click()
-            self.wait_for(window.crm_button)
-            open_card.assert_called_once_with("1", window.current_mode)
+            self.wait_for(window.write_debt_button)
+            open_card.assert_called_once_with("1")
         with patch.object(window.browser, "prepare_debt", return_value=DraftResult(card, "Черновик подготовлен", True)) as draft:
             window.write_debt_button.click()
             self.wait_for(window.crm_button)

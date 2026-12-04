@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -32,6 +33,10 @@ FEED_MESSAGES = (
 
 
 class CrmError(RuntimeError):
+    pass
+
+
+class CrmRefreshCancelled(RuntimeError):
     pass
 
 
@@ -153,6 +158,9 @@ class BrowserCrm:
         self.page = None
         self.pipeline_id = ""
         self.draft_pending = False
+        self._scan_page = self._view_page = None
+        self._scan_cancel = self._scan_checkpoint = None
+        self._opened_view = None
 
     def close(self):
         try:
@@ -167,12 +175,66 @@ class BrowserCrm:
             self.page = self.context = self.driver = None
             self.pipeline_id = ""
             self.draft_pending = False
+            self._opened_view = None
 
     def check_stop(self):
         if self.stop.is_set():
             raise CrmError("Операция amoCRM остановлена.")
+        if self._scan_page is not None and self.page is self._scan_page:
+            self._scan_checkpoint()
+            if self._scan_cancel.is_set():
+                raise CrmRefreshCancelled()
 
-    def open(self, *, dashboard=True):
+    @contextmanager
+    def background_search(self, cancel, checkpoint):
+        # Playwright pages share a session and stay on the same worker thread.
+        if self.context is None:
+            yield
+            return
+        self._view_page = self.page
+        self._scan_cancel, self._scan_checkpoint = cancel, checkpoint
+        try:
+            self.page = self._scan_page = self.context.new_page()
+            self.configure_page(self.page)
+            if not self._view_page.is_closed():
+                self.focus_tab(self._view_page)
+            self.navigate("/dashboard/", wait_until="commit")
+            yield
+        finally:
+            page = self._scan_page
+            self.page, self._view_page, self._scan_page = self._view_page, None, None
+            self._scan_cancel = self._scan_checkpoint = None
+            if page is not None:
+                try:
+                    page.close()
+                except BrowserError:
+                    pass
+
+    def show_known_card(self, id_):
+        if self._scan_page is None:
+            return self.show_card_in_view(id_)
+        self.page = self._view_page
+        try:
+            if self.page is None or self.page.is_closed():
+                self.page = self.context.new_page()
+                self.configure_page(self.page)
+                self.draft_pending = False
+            return self.show_card_in_view(id_)
+        finally:
+            self._view_page, self.page = self.page, self._scan_page
+
+    def show_card_in_view(self, id_):
+        page = self.page
+        if (self._opened_view == (page, id_) and not page.is_closed()
+                and card_id(page.url, self.origin) == id_):
+            self.focus_tab(page)
+            return page
+        self._opened_view = None
+        page = self.open_card(id_, wait_until="commit")
+        self._opened_view = page, id_
+        return page
+
+    def open(self, *, dashboard=True, keep_view=False):
         self.check_stop()
         if self.context is not None and (self.page is None or self.page.is_closed()):
             try:
@@ -195,7 +257,7 @@ class BrowserCrm:
                 self.close()
                 raise CrmError("Не удалось открыть Edge или Chrome. Закройте другое окно «Оплати» или проверьте установку браузера.")
             self.use_existing_page()
-        if not dashboard:
+        if not dashboard or (keep_view and self.page.url.startswith(self.origin + "/")):
             return
         try:
             self.navigate("/dashboard/")
@@ -209,7 +271,12 @@ class BrowserCrm:
         self.page = next((page for page in reversed(pages) if page.url.startswith(self.origin + "/")), None)
         if self.page is None:
             self.page = pages[-1] if pages else self.context.new_page()
-        self.page.set_default_timeout(10000)
+        self.configure_page(self.page)
+
+    @staticmethod
+    def configure_page(page):
+        page.set_default_timeout(8000)
+        page.set_default_navigation_timeout(8000)
 
     def ensure_no_draft(self):
         if not self.draft_pending:
@@ -227,7 +294,8 @@ class BrowserCrm:
         self.check_stop()
         if self.page is None or self.page.is_closed():
             raise CrmError("Окно amoCRM закрыто. Нажмите «Подключить amoCRM…».")
-        self.ensure_no_draft()
+        if self.page is not self._scan_page:
+            self.ensure_no_draft()
         response = self.page.goto(self.origin + path, wait_until=wait_until)
         if response and response.status >= 400:
             raise CrmHttpError(response.status)
@@ -374,7 +442,7 @@ class BrowserCrm:
             if not load_more.count():
                 return lists
             count = feed.locator(".feed-note-wrapper").count()
-            load_more.click()
+            load_more.click(timeout=5000)
             self.page.wait_for_function("""count => {
                 const feed = document.querySelector('.js-card-feed, .card-holder__feed');
                 return feed.querySelectorAll('.feed-note-wrapper').length > count ||
@@ -399,13 +467,17 @@ class BrowserCrm:
                 self.check_stop()
                 try:
                     read_cards[id_] = self.read_card(id_, mode=mode)
-                except CrmError as error:
-                    errors[id_] = str(error)
+                except (CrmError, BrowserError) as error:
+                    if self.page is None or self.page.is_closed():
+                        raise
+                    errors[id_] = (str(error) if isinstance(error, CrmError)
+                                   else "Не удалось загрузить сделку. Повторите обновление amoCRM.")
                     if isinstance(error, CrmModeMismatch):
                         invalid_cards.add(id_)
             return read_cards.get(id_)
 
         for school in report.schools:
+            self.check_stop()
             school_code = payment_school_code(school.name, school_aliases)
             pending = {}
             for group in school.classes:
@@ -427,8 +499,9 @@ class BrowserCrm:
                 pending.setdefault(grade, []).append((key, manual_id))
             if not pending:
                 continue
-            query = urlencode({"skip_filter": "Y", "term": school_code})
-            self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{query}")
+            if self._scan_page is None:
+                query = urlencode({"skip_filter": "Y", "term": school_code})
+                self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{query}")
             grades = set(pending)
             found = self.find_school_leads(school_code, grades, school_code, headers, mode)
             # The CRM search can tokenize a short code at the separator.

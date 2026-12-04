@@ -2,6 +2,7 @@ import unittest
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from threading import Event
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -341,6 +342,38 @@ class BrowserCrmTest(unittest.TestCase):
             page.close()
             with self.assertRaises(BrowserError):
                 crm.focus_tab(page)
+
+    def test_background_read_uses_other_tab_and_known_deal_skips_api_validation(self):
+        crm = BrowserCrm(Path("unused"), origin="https://crm.test")
+        with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
+            crm.context = browser.new_context()
+            crm.context.route("https://crm.test/**", lambda route: route.fulfill(
+                content_type="text/html", body="<textarea data-oplati-draft></textarea>",
+            ))
+            viewer = crm.context.new_page()
+            crm.use_existing_page()
+            crm.navigate("/leads/detail/1")
+            scanned = []
+            with patch.object(crm, "matching_lead") as validate:
+                with crm.background_search(Event(), lambda: scanned.append(crm.page)):
+                    background = crm.page
+                    self.assertIsNot(background, viewer)
+                    self.assertIs(crm.show_known_card("2"), viewer)
+                    self.assertIs(crm.page, background)
+                    self.assertEqual(card_id(viewer.url, crm.origin), "2")
+                    with patch.object(viewer, "goto", wraps=viewer.goto) as goto:
+                        self.assertIs(crm.show_known_card("2"), viewer)
+                        goto.assert_not_called()
+                    viewer.locator("textarea").fill("Долг: нет")
+                    crm.draft_pending = True
+                    crm.navigate("/leads/detail/3")
+                    with self.assertRaisesRegex(CrmError, "черновик"):
+                        crm.show_known_card("4")
+                    self.assertEqual(viewer.locator("textarea").input_value(), "Долг: нет")
+                validate.assert_not_called()
+            self.assertTrue(scanned)
+            self.assertIs(crm.page, viewer)
+            self.assertEqual(crm.context.pages, [viewer])
 
     def test_creates_separate_note_from_order_roster(self):
         order = "Сделать: Внести заказ в ФМ и добавить примечание со списком из ТГ в сделку.\n1. Иванов Иван"

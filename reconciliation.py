@@ -173,6 +173,7 @@ class ClassReconciliation:
     credited: tuple[str, ...]
     warnings: tuple[str, ...]
     can_copy: bool
+    payment_reviews: tuple[tuple[str, str], ...] = ()
 
     @property
     def clipboard_text(self) -> str:
@@ -392,18 +393,27 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
     if deal is None:
         warnings = tuple(dict.fromkeys(f"{row.payment.name} — {row.status}" for row in rows))
         warnings = warnings or ("Карточка класса отсутствует",)
-        return ClassReconciliation(None, (), (), (), warnings, False)
+        reviews = tuple((row.payment.order_id, row.status) for row in rows)
+        return ClassReconciliation(None, (), (), (), warnings, False, reviews)
 
     exceptions = ([deal.list_issue] if deal.list_issue else []) + ([deal.order_issue] if deal.order_issue else [])
+    reviews = []
     safe_matches = defaultdict(list)
+
+    def needs_review(row, reason):
+        reviews.append((row.payment.order_id, reason))
+        exceptions.append(f"{row.payment.name} — {reason}")
+
     for row in rows:
         if row.status not in CONFIRMED_MATCHES:
             detail = f" ({row.detail})" if row.detail else ""
-            exceptions.append(f"{row.payment.name} — {row.status}{detail}")
+            needs_review(row, f"{row.status}{detail}")
         elif not row.payment.is_single_tariff(mode, tariffs=tariffs):
-            exceptions.append(f"{row.payment.name} — сумма или состав заказа требуют проверки")
+            needs_review(row, "сумма или состав заказа требуют проверки")
         elif row.matched_name:
             safe_matches[normalize(row.matched_name)].append(row)
+        else:
+            needs_review(row, "Не найден участник списка должников")
 
     credited_keys = set()
     for name, matches in safe_matches.items():
@@ -411,10 +421,13 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
             credited_keys.add(name)
         else:
             exceptions.append(f"{matches[0].matched_name} — несколько строк списка или оплат")
+            reviews.extend((row.payment.order_id, "Несколько строк списка или оплат для одного участника")
+                           for row in matches)
 
     credited = tuple(person for person in deal.people if normalize(person) in credited_keys)
     debtors = tuple(person for person in deal.people if normalize(person) not in credited_keys)
     can_copy = bool(deal.source and (
         not deal.list_issue or (deal.people and deal.list_issue.startswith(RETAINED_ROWS))
     ))
-    return ClassReconciliation(deal, deal.order_people, debtors, credited, tuple(dict.fromkeys(exceptions)), can_copy)
+    return ClassReconciliation(deal, deal.order_people, debtors, credited,
+                               tuple(dict.fromkeys(exceptions)), can_copy, tuple(reviews))
