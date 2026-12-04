@@ -5,14 +5,17 @@ from tempfile import NamedTemporaryFile
 
 
 class PaymentMode(Enum):
-    NEW_YEAR = ("new-year", "НГ", (1300, 1400, 1500, 1600), "половины и целые кратные тарифам")
-    VIGNETTES = ("vignettes", "Виньетки", (1290, 1390, 1490, 1890), "половины тарифа, целые кратные и их сочетания")
+    NEW_YEAR = ("new-year", "НГ", (1300, 1400, 1500, 1600))
+    VIGNETTES = ("vignettes", "Виньетки", (1290, 1390, 1490, 1890))
 
-    def __init__(self, key, label, tariffs, amount_rule):
+    def __init__(self, key, label, tariffs):
         self.key = key
         self.label = label
         self.tariffs = tariffs
-        self.amount_rule = amount_rule
+
+    @property
+    def amount_rule(self):
+        return "половины тарифа, целые кратные и их сочетания"
 
     @property
     def tariff_label(self):

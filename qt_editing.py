@@ -1,5 +1,6 @@
 import re
 from dataclasses import replace
+from decimal import Decimal
 from uuid import uuid4
 
 from PySide6.QtWidgets import (
@@ -50,11 +51,18 @@ class QtEditing:
             if not person or not re.fullmatch(r"[0-9]{1,10}", rubles) or int(rubles) < 1:
                 QMessageBox.warning(dialog, "Проверьте оплату", "Укажите имя и положительную сумму в целых рублях.")
                 return
-            if items and (not re.fullmatch(r"[0-9]{1,8}", items) or int(items) < 1):
-                QMessageBox.warning(dialog, "Проверьте оплату", "Укажите положительное число позиций или оставьте поле пустым.")
-                return
+            positions = None
+            if items:
+                if not re.fullmatch(r"[0-9]{1,8}(?:[.,][0-9]{1,8})?", items):
+                    QMessageBox.warning(dialog, "Проверьте оплату", "Укажите положительное число позиций или оставьте поле пустым.")
+                    return
+                count = Decimal(items.replace(",", "."))
+                if count <= 0:
+                    QMessageBox.warning(dialog, "Проверьте оплату", "Число позиций должно быть больше нуля.")
+                    return
+                positions = int(count) if count == count.to_integral_value() else count
             school, group = self.current_class
-            values = dict(name=person, amount=int(rubles), quantity=int(items) if items else None)
+            values = dict(name=person, amount=int(rubles), quantity=positions)
             if add:
                 base_school = next(item for item in self.base_report.schools if item.name == school.name)
                 template = next(item for item in base_school.classes if item.label == group.label).payments[0]

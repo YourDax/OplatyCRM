@@ -20,7 +20,7 @@ REQUIRED = (
     "price", "currency", "payment status", "sent",
 )
 PAYMENT_EXPORT_COLUMNS = (*REQUIRED[:4], "сумма заказа", "дата оплаты")
-PRODUCT_LINE = re.compile(r"(\d+)\s*[xх×]\s*\d+(?:[.,]\d+)?\s*=", re.IGNORECASE)
+PRODUCT_LINE = re.compile(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xх×]\s*\d+(?:[.,]\d+)?\s*=", re.IGNORECASE)
 
 
 class ImportErrorXlsx(ValueError):
@@ -65,9 +65,7 @@ def eligible(amount: Decimal, mode: PaymentMode = PaymentMode.NEW_YEAR, *, tarif
         return False
     rubles = int(amount)
     tariffs = mode.tariffs if tariffs is None else tariffs
-    if mode is PaymentMode.VIGNETTES:
-        return any(rubles % (tariff // 2) == 0 for tariff in tariffs)
-    return any(rubles == tariff // 2 or rubles % tariff == 0 for tariff in tariffs)
+    return any(rubles % (tariff // 2) == 0 for tariff in tariffs)
 
 
 @dataclass(frozen=True)
@@ -77,7 +75,7 @@ class Payment:
     letter: str
     name: str
     amount: int
-    quantity: int | None
+    quantity: int | Decimal | None
     order_id: str
     payment_date_export: bool = False
 
@@ -293,7 +291,10 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
                 error = "Не заполнены поля: " + ", ".join(missing)
             else:
                 quantities = PRODUCT_LINE.findall(products)
-                quantity = sum(map(int, quantities)) if quantities else None
+                quantity = None
+                if quantities:
+                    total = sum(Decimal(value.replace(",", ".")) for value in quantities)
+                    quantity = int(total) if total == total.to_integral_value() else total
                 payment = Payment(school, grade, letter, name, int(amount), quantity, order_id,
                                   payment_date_export=payment_date_export)
 

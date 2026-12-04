@@ -146,6 +146,7 @@ class QtMigrationTests(unittest.TestCase):
         self.fixture.source([
             payment_row("new-full", price=1700, products="Фото - 1x1700 = 1700"),
             payment_row("new-half", price=850),
+            payment_row("new-one-and-half", price=2550),
             payment_row("new-many", price=3400, products="Фото - 2x1700 = 3400"),
             payment_row("vignette", price=1910),
         ])
@@ -154,9 +155,9 @@ class QtMigrationTests(unittest.TestCase):
         self.assertEqual(window.report.count, 0)
         QTimer.singleShot(0, lambda: self.submit_editor(QLineEdit, ("1700", "1910")))
         window.show_tariffs()
-        self.assertEqual(window.report.count, 3)
+        self.assertEqual(window.report.count, 4)
         self.assertEqual(load_tariffs(window.tariff_path)[PaymentMode.VIGNETTES], (1910,))
-        expected = {"new-full": False, "new-half": True, "new-many": True}
+        expected = {"new-full": False, "new-half": True, "new-one-and-half": True, "new-many": True}
         for index, row in enumerate(window.payments.rows):
             color = window.payments.index(index, 0).data(Qt.ItemDataRole.BackgroundRole)
             self.assertEqual(color is not None, expected[row.order_id])
@@ -167,6 +168,7 @@ class QtMigrationTests(unittest.TestCase):
             colors = {value.value: value.fill.fgColor.rgb for row in sheet.iter_rows(min_col=2, max_col=2)
                       for value in row if isinstance(value.value, int)}
             self.assertEqual(colors[850], f"00{AMBER}")
+            self.assertEqual(colors[2550], f"00{AMBER}")
             self.assertEqual(colors[3400], f"00{AMBER}")
             self.assertNotEqual(colors[1700], f"00{AMBER}")
         finally:

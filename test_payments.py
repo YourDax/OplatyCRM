@@ -46,12 +46,12 @@ class PaymentTests(unittest.TestCase):
         book.close()
         return path
 
-    def test_exact_tariffs_halves_and_integer_multiples(self):
+    def test_new_year_tariffs_accept_every_multiple_of_a_half(self):
         for tariff in (1300, 1400, 1500, 1600):
-            for value in (tariff // 2, tariff, tariff * 2, tariff * 3, tariff * 4, tariff * 27):
+            for value in (tariff * units // 2 for units in (1, 2, 3, 4, 5, 6, 8, 54)):
                 with self.subTest(value=value):
                     self.assertTrue(eligible(Decimal(value)))
-        for value in ("0", "-1400", "645", "1290", "1390", "1490", "2250", "1500.50", "NaN"):
+        for value in ("0", "-1400", "645", "1290", "1390", "1490", "2251", "1500.50", "NaN"):
             with self.subTest(value=value):
                 self.assertFalse(eligible(Decimal(value)))
 
@@ -99,6 +99,24 @@ class PaymentTests(unittest.TestCase):
         self.assertEqual(report.total, 3870)
         singles = {p.amount for p in report.schools[0].classes[0].payments if p.is_single_tariff(report.mode)}
         self.assertEqual(singles, {1290})
+
+    def test_thirty_and_half_positions_import_as_one_order_in_both_modes(self):
+        for mode, price, amount in ((PaymentMode.NEW_YEAR, 1300, 39650),
+                                    (PaymentMode.VIGNETTES, 1290, 39345)):
+            with self.subTest(mode=mode):
+                path = self.source([payment_row("order-30-half", price=amount,
+                                                 products=f"Фото - 30,5x{price} = {amount}")])
+                report = read_payments(path).report(DAY, mode)
+                self.assertEqual((report.count, report.total), (1, amount))
+                payment = report.schools[0].classes[0].payments[0]
+                self.assertEqual(payment.quantity, Decimal("30.5"))
+                self.assertFalse(payment.is_single_tariff(mode))
+                book = create_workbook(report)
+                self.addCleanup(book.close)
+                sheet = book.worksheets[1]
+                row = next(row for row in sheet.iter_rows() if row[1].value == amount)
+                self.assertEqual(row[1].fill.fgColor.rgb, f"00{AMBER}")
+                self.assertEqual(row[2].value, Decimal("30.5"))
 
     def test_report_and_review(self):
         source = self.source([

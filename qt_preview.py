@@ -74,7 +74,8 @@ class PaymentsTable(QAbstractTableModel):
             return None
         if role != Qt.ItemDataRole.DisplayRole:
             return None
-        return (row.name, money(row.amount), row.quantity, self.statuses.get(row.order_id, ""))[index.column()]
+        quantity = "" if row.quantity is None else str(row.quantity).replace(".", ",")
+        return (row.name, money(row.amount), quantity, self.statuses.get(row.order_id, ""))[index.column()]
 
 
 def money(amount):
