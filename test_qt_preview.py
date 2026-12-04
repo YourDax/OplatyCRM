@@ -20,6 +20,7 @@ from qt_preview import Preview
 from payment_mode import PaymentMode, load_tariffs
 from excel_report import AMBER, create_workbook
 import test_payments
+import updater
 from reconciliation import load_mappings, load_school_aliases, mapping_key
 from test_payments import payment_row
 
@@ -64,6 +65,21 @@ class QtMigrationTests(unittest.TestCase):
     def pick_class(self):
         school = self.window.groups.index(0, 0)
         self.window.schools.setCurrentIndex(self.window.groups.index(0, 0, school))
+
+    def test_version_is_visible_in_both_modes_and_themes(self):
+        window = self.window
+        window.show()
+        window.resize(980, 590)
+        for scheme in SCHEMES:
+            window.appearance = Appearance("modern", scheme)
+            window.apply_appearance()
+            for mode in PaymentMode:
+                window.switch_mode(mode)
+                self.app.processEvents()
+                self.assertTrue(window.version_button.isVisible())
+                self.assertEqual(window.version_button.text(), f"v{updater.VERSION}")
+                self.assertIn(updater.VERSION, window.windowTitle())
+                self.assertLess(window.version_button.geometry().right(), window.hero.width())
 
     def submit_editor(self, widget_type, values):
         dialog = self.app.activeModalWidget()

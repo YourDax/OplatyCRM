@@ -9,17 +9,21 @@ import shutil
 import subprocess
 import tempfile
 import time
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 VERSION = Path(__file__).with_name("VERSION").read_text(encoding="utf-8-sig").strip()
 APP_EXE = "Oplati.exe"
 RELEASE_API = "https://api.github.com/repos/YourDax/OplatyCRM/releases/latest"
 RELEASE_DOWNLOAD = "https://github.com/YourDax/OplatyCRM/releases/download"
+RELEASES_PAGE = "https://github.com/YourDax/OplatyCRM/releases/latest"
 LAUNCH_ENV = "OPLATI_UPDATE_LAUNCH"
 REPLACE_ENV = "OPLATI_UPDATE_REPLACE"
 MAX_DOWNLOAD = 250 * 1024 * 1024
 START_LIMIT = 40
+RETRY_START_AFTER = 300
 
 
 def version_parts(version):
@@ -52,22 +56,60 @@ def select_asset(release, current):
     return None
 
 
-def fetch(url):
-    return urlopen(Request(url, headers={"User-Agent": f"Oplati/{VERSION}"}), timeout=4)
+def fetch(url, timeout=8):
+    headers = {"User-Agent": f"Oplati/{VERSION}", "Cache-Control": "no-cache"}
+    return urlopen(Request(url, headers=headers), timeout=timeout)
+
+
+def latest_release(current):
+    with fetch(RELEASE_API) as response:
+        release = json.loads(response.read(1024 * 1024))
+    selected = select_asset(release, current)
+    if selected is None and isinstance(release, dict):
+        tag = release.get("tag_name", "")
+        if (isinstance(tag, str) and tag.startswith("v")
+                and version_parts(tag[1:]) > version_parts(current)
+                and not (release.get("draft") or release.get("prerelease"))):
+            raise OSError("The latest release has no verified Windows executable")
+    return selected
+
+
+def retry_network(operation):
+    try:
+        return operation()
+    except HTTPError as error:
+        if error.code not in (408, 500, 502, 503, 504):
+            raise
+    except (URLError, TimeoutError, ConnectionError, HTTPException):
+        pass
+    time.sleep(0.5)
+    return operation()
+
+
+def recently_failed(build):
+    try:
+        return time.time() - (build / "failed").stat().st_mtime < RETRY_START_AFTER
+    except FileNotFoundError:
+        return False
 
 
 def stage_release(root, current, progress):
     progress("Проверяю обновления…")
-    with fetch(RELEASE_API) as response:
-        selected = select_asset(json.loads(response.read(1024 * 1024)), current)
+    selected = retry_network(lambda: latest_release(current))
     if selected is None:
         return None
 
     version, asset = selected
     build = root / version
-    if (build / "failed").exists():
-        return None
+    if recently_failed(build):
+        raise OSError("The latest release failed to start recently")
     build.mkdir(exist_ok=True)
+    retry_network(lambda: download_release(build, asset, progress))
+    return build
+
+
+def download_release(build, asset, progress):
+    version = build.name
     partial = build / "Oplati.download"
     size = asset["size"]
     digest = hashlib.sha256()
@@ -75,7 +117,7 @@ def stage_release(root, current, progress):
     deadline = time.monotonic() + 120
     progress(f"Скачиваю версию {version}… 0%")
     try:
-        with fetch(asset["browser_download_url"]) as response, partial.open("wb") as output:
+        with fetch(asset["browser_download_url"], timeout=15) as response, partial.open("wb") as output:
             while chunk := response.read1(1024 * 1024):
                 received += len(chunk)
                 if received > size or time.monotonic() > deadline:
@@ -86,12 +128,13 @@ def stage_release(root, current, progress):
                 if downloaded != percent:
                     percent = downloaded
                     progress(f"Скачиваю версию {version}… {percent}%")
-        if received != size or f"sha256:{digest.hexdigest()}" != asset["digest"]:
+        if received != size:
+            raise ConnectionError("Update download was incomplete")
+        if f"sha256:{digest.hexdigest()}" != asset["digest"]:
             raise OSError("Update failed integrity verification")
         partial.replace(build / APP_EXE)
     finally:
         partial.unlink(missing_ok=True)
-    return build
 
 
 def file_identity(path):
@@ -108,7 +151,7 @@ def replace_launcher(source, request, wait_seconds=15):
         filename, expected = json.loads(request)
         target = Path(filename)
         if not target.is_absolute() or target == source or file_identity(target) != expected:
-            return
+            return False
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".oplati-", suffix=".tmp",
                                          delete=False) as output:
             pending = Path(output.name)
@@ -121,15 +164,16 @@ def replace_launcher(source, request, wait_seconds=15):
                 # Serialize concurrent replacements and recheck the original under the lock.
                 with (source.parent.parent / "startup.lock").open("a+b") as lock:
                     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                    if file_identity(target) == expected:
-                        pending.replace(target)
-                return
+                    if file_identity(target) != expected:
+                        return False
+                    pending.replace(target)
+                return True
             except PermissionError:
                 if time.monotonic() >= deadline:
-                    return
+                    return False
                 time.sleep(0.2)
     except (OSError, ValueError, TypeError):
-        pass
+        return False
     finally:
         if pending is not None:
             try:
@@ -182,7 +226,7 @@ def confirm_start(launch):
     return False
 
 
-def select_version(root, args, progress, launcher=None):
+def select_version(root, args, progress, launcher=None, *, report_error=lambda _: None):
     """Return whether a newer process took over. Only one launcher stages files at a time."""
     import msvcrt
 
@@ -195,6 +239,7 @@ def select_version(root, args, progress, launcher=None):
                 break
             except PermissionError:
                 if time.monotonic() >= deadline:
+                    report_error("Проверка обновлений занята другим запуском программы.")
                     return False
                 time.sleep(0.25)
         cached = sorted(
@@ -208,7 +253,8 @@ def select_version(root, args, progress, launcher=None):
         )
         try:
             candidate = stage_release(root, cached[0].name if cached else VERSION, progress)
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPException):
+            report_error("Не удалось получить обновление. Нажмите номер версии, чтобы проверить ещё раз.")
             candidate = None
 
         replacement = None
@@ -221,6 +267,7 @@ def select_version(root, args, progress, launcher=None):
             progress(f"Запускаю версию {build.name}…")
             if start_build(build, args, replacement):
                 try:
+                    (build / "failed").unlink(missing_ok=True)
                     (build / "verified-start").touch()
                     # Keep this release and the previous working one for offline fallback.
                     keep = {build, *cached[:1]}
@@ -234,8 +281,10 @@ def select_version(root, args, progress, launcher=None):
                 return True
             try:
                 (build / "failed").touch()
+                (build / "verified-start").unlink(missing_ok=True)
                 (build / APP_EXE).unlink(missing_ok=True)
             except OSError:
                 pass
+            report_error(f"Версия v{build.name} не запустилась. Попытка повторится при следующем запуске через 5 минут.")
             progress("Запускаю предыдущую версию…")
     return False

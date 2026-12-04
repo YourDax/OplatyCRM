@@ -1,11 +1,14 @@
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import URLError
 
 import updater
 
@@ -52,6 +55,39 @@ class UpdateTests(unittest.TestCase):
                         with self.assertRaisesRegex(OSError, "integrity"):
                             updater.stage_release(root, "1.0.0", lambda _: None)
                         self.assertEqual(list((root / VERSION).iterdir()), [])
+
+    def test_retries_metadata_and_interrupted_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            responses = [URLError("temporary"), io.BytesIO(json.dumps(release()).encode()),
+                         io.BytesIO(PAYLOAD[:4]), io.BytesIO(PAYLOAD)]
+            with (patch.object(updater, "fetch", side_effect=responses) as fetch,
+                  patch.object(updater.time, "sleep")):
+                build = updater.stage_release(Path(directory), "1.0.0", lambda _: None)
+            self.assertEqual((build / updater.APP_EXE).read_bytes(), PAYLOAD)
+            self.assertFalse((build / "Oplati.download").exists())
+            self.assertEqual(fetch.call_count, 4)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows startup lock")
+    def test_retries_previously_failed_release_after_cooldown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / VERSION
+            build.mkdir()
+            failed = build / "failed"
+            failed.touch()
+            responses = [io.BytesIO(json.dumps(release()).encode()) for _ in range(2)]
+            responses.append(io.BytesIO(PAYLOAD))
+            with (patch.object(updater, "fetch", side_effect=responses) as fetch,
+                  patch.object(updater, "start_build", return_value=True) as start):
+                self.assertFalse(updater.select_version(root, [], lambda _: None))
+                start.assert_not_called()
+                old = time.time() - updater.RETRY_START_AFTER - 1
+                os.utime(failed, (old, old))
+                self.assertTrue(updater.select_version(root, [], lambda _: None))
+                start.assert_called_once_with(build, [], None)
+                self.assertEqual(fetch.call_count, 3)
+            self.assertFalse(failed.exists())
+            self.assertTrue((build / "verified-start").exists())
 
     @unittest.skipUnless(sys.platform == "win32", "Windows startup lock")
     def test_failed_upgrade_falls_back_to_working_cache_and_offline_uses_cache(self):

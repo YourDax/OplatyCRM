@@ -6,12 +6,13 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime
+from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
 
-from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPalette, QStandardItem, QStandardItemModel
+from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPalette, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHeaderView, QHBoxLayout,
@@ -134,6 +135,7 @@ class Preview(QMainWindow, QtEditing):
     imported = Signal(object)
     crm_finished = Signal(object)
     crm_action_finished = Signal(object)
+    update_notice = Signal(str)
     entry_role = Qt.ItemDataRole.UserRole + 1
 
     def __init__(self):
@@ -146,6 +148,7 @@ class Preview(QMainWindow, QtEditing):
         self.browser_connected = False
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.imported.connect(self.finish_import, Qt.ConnectionType.QueuedConnection)
+        self.update_notice.connect(self.show_update_notice, Qt.ConnectionType.QueuedConnection)
 
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         profile = local / ("Oplati" if self.release_build() else "OplatiQtPreview")
@@ -209,6 +212,11 @@ class Preview(QMainWindow, QtEditing):
             self.mode_buttons[mode] = button
             self.hero_layout.addWidget(button)
         self.current_mode = load_payment_mode(self.mode_path)
+        self.version_button = self.button(f"v{updater.VERSION}", self.check_updates)
+        self.version_button.setObjectName("appVersion")
+        self.version_button.setAccessibleName(f"Версия v{updater.VERSION}. Проверить обновления")
+        self.version_button.setToolTip("Проверить обновления")
+        self.hero_layout.addWidget(self.version_button)
         self.hero_layout.addWidget(self.button("Настройки", self.show_settings))
         self.trim = QFrame()
         self.trim.setObjectName("trim")
@@ -426,8 +434,7 @@ class Preview(QMainWindow, QtEditing):
 
     @staticmethod
     def release_build():
-        return (sys.platform == "win32" and getattr(sys, "frozen", False)
-                and Path(sys.executable).name.casefold() == updater.APP_EXE.casefold())
+        return sys.platform == "win32" and getattr(sys, "frozen", False)
 
     @staticmethod
     def button(text, action, *, primary=False):
@@ -494,6 +501,9 @@ class Preview(QMainWindow, QtEditing):
             #hero {{ background: {palette.header}; }}
             #heroTitle {{ color: {palette.header_text}; font: 600 {18 if modern else 22}pt "Segoe UI"; }}
             #heroSubtitle {{ color: {palette.header_muted}; }}
+            #appVersion {{ color: {palette.on_accent}; background: {palette.accent};
+                border: 1px solid {palette.accent}; border-radius: 6px; font-weight: 600; padding: 3px 9px; }}
+            #appVersion:hover, #appVersion:focus {{ background: {palette.accent_hover}; border-color: {palette.on_accent}; }}
             #trim {{ background: {palette.accent}; }}
             #muted {{ color: {palette.muted}; }}
             #sectionTitle {{ color: {palette.title}; font: 600 14pt "Segoe UI"; }}
@@ -585,6 +595,50 @@ class Preview(QMainWindow, QtEditing):
         for layout in self.metric_layouts:
             layout.setDirection(QHBoxLayout.Direction.LeftToRight if compact else QHBoxLayout.Direction.TopToBottom)
             layout.setContentsMargins(12, 4 if compact else 7, 12, 4 if compact else 7)
+
+    def show_update_notice(self, message):
+        self.statusBar().showMessage(message, 15000)
+
+    def check_updates(self):
+        self.version_button.setEnabled(False)
+        self.show_update_notice("Проверяю обновления…")
+        pool = ThreadPoolExecutor(max_workers=1)
+        result = pool.submit(updater.retry_network, lambda: updater.latest_release(updater.VERSION))
+        pool.shutdown(wait=False)
+
+        def finish():
+            if not result.done():
+                return
+            timer.stop()
+            timer.deleteLater()
+            self.statusBar().clearMessage()
+            self.version_button.setEnabled(True)
+            box = QMessageBox(self)
+            box.setWindowTitle("Обновления Oplati")
+            box.addButton("Закрыть", QMessageBox.ButtonRole.RejectRole)
+            link = updater.RELEASES_PAGE
+            try:
+                release = result.result()
+            except (OSError, ValueError, HTTPException):
+                box.setText("Не удалось проверить обновления. Попробуйте позже или откройте страницу выпуска.")
+                download = box.addButton("Открыть страницу выпуска", QMessageBox.ButtonRole.ActionRole)
+            else:
+                if release is None:
+                    box.setText(f"Установлена актуальная версия v{updater.VERSION}.")
+                    box.exec()
+                    return
+                version, asset = release
+                link = asset["browser_download_url"]
+                box.setText(f"Доступна версия v{version}. Перезапустите программу для автообновления "
+                            "или скачайте EXE вручную.")
+                download = box.addButton("Скачать EXE", QMessageBox.ButtonRole.ActionRole)
+            box.exec()
+            if box.clickedButton() is download:
+                QDesktopServices.openUrl(QUrl(link))
+
+        timer = QTimer(self)
+        timer.timeout.connect(finish)
+        timer.start(100)
 
     def show_settings(self):
         dialog = QDialog(self)
@@ -1340,8 +1394,7 @@ class Preview(QMainWindow, QtEditing):
         mode = self.current_mode
         for item, button in self.mode_buttons.items():
             button.setChecked(item is mode)
-        version = updater.VERSION if self.release_build() else "Qt"
-        self.setWindowTitle(f"Оплаты по школам — {mode.label} — {version}")
+        self.setWindowTitle(f"Оплаты по школам — {mode.label} — {updater.VERSION}")
         if self.source is not None:
             report = self.source.report(day, mode, tariffs=self.tariff_settings[mode])
         else:
@@ -1506,7 +1559,14 @@ def main():
                 QTimer.singleShot(0, app.quit)
                 return
             if replacement:
-                Thread(target=updater.replace_launcher, args=(Path(sys.executable), replacement)).start()
+                def replace_portable():
+                    if not updater.replace_launcher(Path(sys.executable), replacement):
+                        window.update_notice.emit(
+                            "Новая версия запустилась, но исходный EXE не заменён. "
+                            "Проверьте доступ к файлу или скачайте EXE вручную."
+                        )
+
+                Thread(target=replace_portable).start()
         window.show()
         if initial is not None:
             window.load_file(initial)
@@ -1521,10 +1581,11 @@ def main():
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(label)
         messages = SimpleQueue()
+        errors = []
         pool = ThreadPoolExecutor(max_workers=1)
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         result = pool.submit(updater.select_version, local / "Oplati" / "updates", sys.argv[1:],
-                             messages.put, Path(sys.executable))
+                             messages.put, Path(sys.executable), report_error=errors.append)
         pool.shutdown(wait=False)
 
         def poll():
@@ -1539,12 +1600,15 @@ def main():
             try:
                 started = result.result()
             except OSError:
+                errors.append("Не удалось сохранить обновление. Нажмите номер версии, чтобы проверить выпуск.")
                 started = False
             if started:
                 app.quit()
             else:
                 open_window()
                 status.close()
+                if errors:
+                    window.show_update_notice(errors[-1])
 
         status.show()
         QTimer.singleShot(100, poll)
