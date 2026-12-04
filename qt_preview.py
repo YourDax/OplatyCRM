@@ -16,7 +16,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QPalette, QStandardItem, QSt
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHeaderView, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabWidget, QTableView,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QStyle, QTabWidget, QTableView,
     QPlainTextEdit, QInputDialog, QLineEdit,
     QSizePolicy, QTreeView, QVBoxLayout, QWidget,
 )
@@ -384,7 +384,12 @@ class Preview(QMainWindow, QtEditing):
         self.copy_debt = self.button("Копировать", self.copy_debtors, primary=True)
         self.copy_debt.setAccessibleName("Скопировать должников")
         self.paste_debt = self.button("Вставить должников…", lambda: self.edit_roster("debt"))
-        debt.addWidget(ActionRow(self.copy_debt, self.paste_debt))
+        self.remove_debt = self.button("", self.remove_debtors)
+        self.remove_debt.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
+        self.remove_debt.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.remove_debt.setToolTip("Убрать выбранных должников")
+        self.remove_debt.setAccessibleName(self.remove_debt.toolTip())
+        debt.addWidget(ActionRow(self.copy_debt, self.paste_debt, self.remove_debt))
         debt_table = self.debt_table = QTreeView()
         debt_table.setRootIsDecorated(False)
         debt_table.setAlternatingRowColors(True)
@@ -393,9 +398,8 @@ class Preview(QMainWindow, QtEditing):
         debt_model.setHorizontalHeaderLabels(("Имя",))
         debt_table.setModel(debt_model)
         debt.addWidget(debt_table, 1)
-        self.remove_debt = self.button("Убрать выбранных", self.remove_debtors)
         self.edit_debt = self.button("Изменить…", lambda: self.edit_roster("result"))
-        debt.addWidget(ActionRow(self.remove_debt, self.edit_debt))
+        debt.addWidget(self.edit_debt, alignment=Qt.AlignmentFlag.AlignLeft)
         debt_table.selectionModel().selectionChanged.connect(lambda *_: self.update_actions())
         comparison.addWidget(debt_panel)
         comparison.setStretchFactor(0, 1)
