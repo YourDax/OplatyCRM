@@ -89,12 +89,15 @@ class Card:
         orders = list(dict.fromkeys(block for block in blocks if not DEBT.match(block)))
         # A standalone debt note is where the updated debt is saved after reconciliation.
         debt_notes = self.debts
+        other_debts = list(dict.fromkeys(block for block in blocks if DEBT.match(block)))
         if debt_notes:
             debts = [block for note in debt_notes
                      for block in (roster_blocks(note.text, grade) or ("Долг",))]
+            if debts == ["Долг"] and other_debts:
+                debts = other_debts
             raw_debts = tuple(note.text for note in debt_notes)
         else:
-            debts = list(dict.fromkeys(block for block in blocks if DEBT.match(block)))
+            debts = other_debts
             raw_debts = tuple(debts)
         source, people, issue, roster, roster_issue = pick_lists(orders + debts, grade)
         if len(debt_notes) > 1:
@@ -105,7 +108,7 @@ class Card:
             roster_issue = self.source_error or "В сделке не найден список на заказ"
         elif not roster:
             roster_issue = "В сделке найдены разные списки на заказ"
-        if not debts:
+        if source != "Долг" and len(debt_notes) <= 1:
             issue = roster_issue or self.source_error
         elif self.source_error and not roster_issue:
             roster_issue = self.source_error

@@ -164,14 +164,55 @@ class QtMigrationTests(unittest.TestCase):
 
     def test_manual_roster_can_be_pasted_and_edited(self):
         window = self.window
-        text = "1. Иванов Иван\n2. Сидорова Анна\nДолг:\n1. Иванов Иван\n2. Сидорова Анна"
+        card = Card("1", "НГ 1б 1002", ())
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=CrmSnapshot((card,))):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        self.assertEqual(window.selected_crm_card(), card)
+        self.assertFalse(window.class_view.order_people)
+
+        text = "1 Б\n1 Ким\n2 Иванов Иван\n3. Сидорова Анна\n№4 — Петров Пётр"
         QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, (text,)))
-        window.paste_lists.click()
-        self.assertEqual(window.class_view.debtors, ("Сидорова Анна",))
+        window.paste_order.click()
+        names = ("Ким", "Иванов Иван", "Сидорова Анна", "Петров Пётр")
+        unpaid = ("Ким", "Сидорова Анна", "Петров Пётр")
+        self.assertEqual(window.class_view.order_people, names)
+        self.assertEqual(window.rosters[0].toPlainText(), "\n".join(names))
+        self.assertEqual(window.class_view.credited, ("Иванов Иван",))
+        self.assertEqual(window.class_view.debtors, unpaid)
         self.assertTrue(window.copy_debt.isEnabled())
+
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("(1) Петров Пётр",)))
+        window.paste_debt.click()
+        self.assertEqual(window.class_view.order_people, names)
+        self.assertEqual(window.class_view.debtors, ("Петров Пётр",))
         QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("Смирнова Мария",)))
         window.edit_debt.click()
         self.assertEqual(window.class_view.debtors, ("Смирнова Мария",))
+
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("Долг: нет",)))
+        window.paste_debt.click()
+        self.assertFalse(window.class_view.debtors)
+        self.assertEqual(window.class_view.clipboard_text, "Долг: нет")
+
+        def restore_debt():
+            dialog = self.app.activeModalWidget()
+            buttons = dialog.findChild(QDialogButtonBox)
+            next(button for button in buttons.buttons() if button.text() == "Восстановить").click()
+
+        QTimer.singleShot(0, restore_debt)
+        window.paste_debt.click()
+        self.assertEqual(window.class_view.debtors, unpaid)
+
+    def test_pasting_order_preserves_debt_before_linking_a_card(self):
+        window = self.window
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("1 Сидорова Анна",)))
+        window.paste_debt.click()
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, ("1 Иванов Иван\n2 Сидорова Анна",)))
+        window.paste_order.click()
+        self.assertEqual(window.class_view.order_people, ("Иванов Иван", "Сидорова Анна"))
+        self.assertEqual(window.class_view.debtors, ("Сидорова Анна",))
+        self.assertFalse(window.class_view.credited)
 
     def test_debt_only_paste_counts_and_marks_uncredited_payments(self):
         window = self.window

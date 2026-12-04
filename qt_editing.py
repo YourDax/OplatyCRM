@@ -8,8 +8,8 @@ from PySide6.QtWidgets import (
     QMessageBox, QPlainTextEdit, QVBoxLayout,
 )
 
-from crm_order import parse_pasted_people, parse_pasted_rosters
-from reconciliation import Deal, class_key, class_reconciliation, match_payment, normalize, roster_key
+from crm_order import DEBT_HEADING, parse_pasted_people
+from reconciliation import EMPTY_DEBT, Deal, class_key, class_reconciliation, match_payment, normalize, roster_key
 
 
 class QtEditing:
@@ -107,8 +107,11 @@ class QtEditing:
             return
         deal = self.class_view.deal if self.class_view else None
         key = self.list_key(deal)
-        titles = {"paste": "Вставить заказ и долг", "debt": "Вставить должников", "order": "Список на заказ",
+        grade = class_key(self.current_class[1].label)
+        titles = {"paste_order": "Вставить список на заказ", "debt": "Вставить должников", "order": "Список на заказ",
                   "raw": "Долг из amoCRM", "result": "Должники после сверки"}
+        edit_section = {"paste_order": "order", "debt": "raw"}.get(section, section)
+        edit_key = key, edit_section
         text = self.rosters[0].toPlainText() if section == "order" else ""
         if section == "raw":
             text = self.rosters[1].toPlainText()
@@ -118,44 +121,46 @@ class QtEditing:
         dialog.setWindowTitle(titles[section])
         dialog.resize(640, 430)
         layout = QVBoxLayout(dialog)
-        if section == "paste":
-            layout.addWidget(QLabel("Вставьте участников заказа, строку «Долг:» и список должников."))
-        elif section == "debt":
+        if section == "paste_order":
+            layout.addWidget(QLabel("Вставьте участников заказа, по одному на строку."))
+        elif section in ("debt", "raw"):
             layout.addWidget(QLabel("Вставьте по одному должнику на строку или напишите «Долг: нет»."))
         editor = QPlainTextEdit(text)
         layout.addWidget(editor)
 
+        def clear_result():
+            if edit_section == "raw" or (edit_section == "order" and (deal is None or deal.source != "Долг")):
+                self.roster_edits.pop((key, "result"), None)
+
         def save():
             raw = editor.toPlainText().strip()
-            if section == "paste":
-                try:
-                    order, debt = parse_pasted_rosters(raw)
-                except ValueError as error:
-                    QMessageBox.warning(dialog, "Списки", str(error))
+            parsed = parse_pasted_people(raw, grade=grade)
+            if edit_section == "order":
+                if not parsed.people:
+                    QMessageBox.warning(dialog, "Список на заказ", "Вставьте имена участников заказа.")
                     return
-                self.roster_edits[key, "order"] = order
-                self.roster_edits[key, "raw"] = debt
-                self.roster_edits.pop((key, "result"), None)
-            elif section == "debt":
-                if not parse_pasted_people(raw).people and normalize(raw).rstrip(" .") != "долг: нет":
+                self.roster_edits[edit_key] = parsed
+            elif edit_section == "raw":
+                if not parsed.people and normalize(DEBT_HEADING.sub("", raw, count=1)).strip(" .") not in EMPTY_DEBT:
                     QMessageBox.warning(dialog, "Должники", "Вставьте имена должников или напишите «Долг: нет».")
                     return
-                self.roster_edits[key, "raw"] = raw
-                self.roster_edits.pop((key, "result"), None)
-            elif section == "order":
-                self.roster_edits[key, section] = parse_pasted_people(raw)
-            elif section == "raw":
-                self.roster_edits[key, section] = raw
+                self.roster_edits[edit_key] = parsed
             else:
                 credited = frozenset(normalize(person) for person in self.class_view.credited) if self.class_view else frozenset()
-                self.roster_edits[key, section] = parse_pasted_people(raw).people, credited
+                self.roster_edits[edit_key] = parsed.people, credited
+            clear_result()
+            dialog.accept()
+
+        def restore():
+            self.roster_edits.pop(edit_key, None)
+            clear_result()
             dialog.accept()
 
         buttons = self.dialog_buttons(dialog, layout)
         buttons.accepted.connect(save)
-        if section not in ("paste", "debt") and (key, section) in self.roster_edits:
+        if edit_key in self.roster_edits:
             reset = buttons.addButton("Восстановить", QDialogButtonBox.ButtonRole.ResetRole)
-            reset.clicked.connect(lambda: (self.roster_edits.pop((key, section), None), dialog.accept()))
+            reset.clicked.connect(restore)
         if dialog.exec():
             self.refresh_roster_view()
 
@@ -171,12 +176,11 @@ class QtEditing:
         if order is not None:
             issue = f"Строки для проверки: {order.unrecognized}" if order.unrecognized else ""
             deal = replace(deal, order_people=order.people, order_issue=issue)
-            if deal.source != "Долг" and not deal.debt_notes:
+            if deal.source != "Долг":
                 deal = replace(deal, source="Список на заказ", people=order.people, list_issue=issue)
         if raw is not None:
-            parsed = parse_pasted_people(raw)
-            issue = f"Строки для проверки: {parsed.unrecognized}" if parsed.unrecognized else ""
-            deal = replace(deal, source="Долг", people=parsed.people, list_issue=issue)
+            issue = f"Строки для проверки: {raw.unrecognized}" if raw.unrecognized else ""
+            deal = replace(deal, source="Долг", people=raw.people, list_issue=issue)
         return deal
 
     def class_result(self, group, matched_rows):

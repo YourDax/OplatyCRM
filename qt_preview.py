@@ -403,7 +403,7 @@ class Preview(QMainWindow, QtEditing):
         comparison.setSizes([460, 440])
         self.rosters = []
         self.roster_buttons = []
-        self.paste_lists = self.button("Вставить заказ и долг…", lambda: self.edit_roster("paste"))
+        self.paste_order = self.button("Вставить список на заказ…", lambda: self.edit_roster("paste_order"))
         for section, caption in (("order", "Список на заказ"), ("raw", "Долг из amoCRM")):
             page = QWidget()
             roster_layout = QVBoxLayout(page)
@@ -412,7 +412,7 @@ class Preview(QMainWindow, QtEditing):
             roster_layout.addWidget(text)
             edit = self.button("Редактировать…", lambda _checked=False, key=section: self.edit_roster(key))
             if section == "order":
-                roster_layout.addWidget(ActionRow(edit, self.paste_lists))
+                roster_layout.addWidget(ActionRow(edit, self.paste_order))
             else:
                 roster_layout.addWidget(edit, alignment=Qt.AlignmentFlag.AlignLeft)
             tabs.addTab(page, caption)
@@ -941,7 +941,7 @@ class Preview(QMainWindow, QtEditing):
         for button in self.payment_buttons[1:3]:
             button.setEnabled(active and selected)
         self.payment_buttons[3].setEnabled(active and self.payment_key() in self.payment_edits)
-        for button in (*self.roster_buttons, self.paste_lists, self.paste_debt):
+        for button in (*self.roster_buttons, self.paste_order, self.paste_debt):
             button.setEnabled(active)
         can_copy = bool(self.class_view and self.class_view.can_copy)
         self.copy_debt.setEnabled(can_copy)
@@ -1527,7 +1527,10 @@ class Preview(QMainWindow, QtEditing):
             self.rosters[0].setPlainText("\n".join(self.class_view.order_people))
             deal = self.class_view.deal
             raw = self.roster_edits.get((self.list_key(deal), "raw"))
-            self.rosters[1].setPlainText(raw if raw is not None else "\n\n".join(deal.debt_notes) if deal else "")
+            if raw is not None:
+                self.rosters[1].setPlainText("\n".join(raw.people) or "Долг: нет")
+            else:
+                self.rosters[1].setPlainText("\n\n".join(deal.debt_notes) if deal else "")
         else:
             for roster in self.rosters:
                 roster.clear()

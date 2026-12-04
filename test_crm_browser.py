@@ -585,6 +585,19 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(("Иванов Иван",), view.credited)
         self.assertEqual(("Сидорова Анна", "Петров Пётр"), view.debtors)
 
+    def test_mixed_numbering_in_order_task_is_used_when_no_debt_list_exists(self):
+        order = ("Сделать: Внести заказ\n1 Б\n1 Иванов Иван\n2\tСидорова Анна\n"
+                 "(3) Петров Пётр\n№4 — Смирнова Мария\n• 5) Васильев Антон\n"
+                 "6:Кузнецова Ева\n7Котов Илья\n8 - Белов Фёдор")
+        task = {"entity_id": 1, "entity_type": "leads", "text": order}
+        crm = FixtureCrm([self.target], [Note("10", "Долг:", 1)], (task,))
+        view = class_reconciliation(reconcile(self.report, crm.search(self.report, {}).as_crm()).rows)
+        self.assertEqual(("Иванов Иван", "Сидорова Анна", "Петров Пётр", "Смирнова Мария",
+                          "Васильев Антон", "Кузнецова Ева", "Котов Илья", "Белов Фёдор"), view.order_people)
+        self.assertEqual(("Иванов Иван",), view.credited)
+        self.assertEqual(view.order_people[1:], view.debtors)
+        self.assertTrue(view.can_copy)
+
     def test_unpaid_first_student_is_kept_with_inline_heading_or_missing_number(self):
         for roster in (
             "1б (3) Сидорова Анна\nИванов Иван\nПетров Пётр",

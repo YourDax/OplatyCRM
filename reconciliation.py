@@ -23,7 +23,11 @@ PREFIX = re.compile(r"^(?:автосделка\s*:\s*)?нг\b\s*", re.I)
 AUTO_PREFIX = re.compile(r"^автосделка\s*:\s*")
 DEAL_BRANCH = re.compile(r"\s*[-–—]\s*(?:сп|до)\s*\d+$", re.I)
 DEBT = re.compile(r"^\s*долг\b[\s:.–—-]*", re.I)
-NUMBERED = re.compile(r"^\d+\s*(?:[.)–—:-]\s*|\s+|(?=[а-яё]))", re.I)
+BULLET_LINE = re.compile(r"^[-–—•●▪*]\s+")
+NUMBERED = re.compile(
+    r"^(?:[№#]\s*)?(?:\(\s*(\d+)\s*\)\s*|"
+    r"(\d+)(?:\s*[.)：:–—-](?!\d)\s*|\s+|(?=[^\W\d_])))"
+)
 NOTE_EVENT = re.compile(r"\b(?:оплат\w*|предоплат\w*|добавить|заменить|добавил\w*)\b")
 PHOTO_COMMENT = re.compile(r"\s+\((?:замазать|заретушировать|ретушь|убрать)\b[^()]*\)\s*$", re.I)
 LATIN_LETTERS = str.maketrans("abcehkmoptxy", "авсенкмортху")
@@ -207,7 +211,7 @@ def parse_people(lines: list[str]) -> NoteList:
         raw = clean(line)
         if not raw:
             continue
-        body = NUMBERED.sub("", raw).strip()
+        body = NUMBERED.sub("", BULLET_LINE.sub("", raw)).strip()
         if all(recognized_person(part) for part in roster_name(body).split("+")):
             people.append(body.strip(" .,;"))
         else:
@@ -227,7 +231,7 @@ def order_people(note: str, grade: str) -> NoteList | None:
     if heading_grade:
         return parse_people(lines[1:]) if heading_grade == grade else None
     normalized = [normalize(line) for line in lines]
-    if normalized and NUMBERED.match(normalized[0]):
+    if normalized and (NUMBERED.match(normalized[0]) or BULLET_LINE.match(normalized[0])):
         return parse_people(lines)
     if len(lines) >= 2:
         names = parse_people(lines)
@@ -265,10 +269,9 @@ def pick_lists(notes: list[str], grade: str) -> tuple[str, tuple[str, ...], str,
             if order is not None and (order.people or order.unrecognized):
                 orders.append(order)
     order_people_list, order_issue = select_note_list(orders, "Список на заказ")
-    if debts:
+    # A lone empty heading supplies no debt roster. Keep conflicting notes for review.
+    if debts and debts != [NoteList((), 1)]:
         people, issue = select_note_list(debts, "Долг")
-        if issue and not people and len(debts) == 1:
-            issue = "Не удалось прочитать список в примечании «Долг»"
         if not orders:
             order_issue = "Исходный список на заказ отсутствует в выгрузке"
         elif order_issue == "Найдено несколько разных списков":

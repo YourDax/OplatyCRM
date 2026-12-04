@@ -2,7 +2,7 @@ import re
 from html import unescape
 from html.parser import HTMLParser
 
-from reconciliation import EMPTY_DEBT, NOTE_EVENT, class_key, normalize, parse_people
+from reconciliation import BULLET_LINE, EMPTY_DEBT, NOTE_EVENT, NUMBERED, class_key, normalize, parse_people
 
 
 ORDER_TASK = re.compile(
@@ -10,12 +10,9 @@ ORDER_TASK = re.compile(
     re.I,
 )
 NUMBERED_MARKER = r"[.)](?:[^\S\n]+|(?=$|[a-zа-яё?…*_(\[]))"
-NUMBERED_LINE = re.compile(rf"^\s*(\d{{1,3}}){NUMBERED_MARKER}", re.I)
-COMPACT_NUMBERED_LINE = re.compile(r"^(\d{1,3})(?=[А-ЯЁA-Z][а-яёa-z])")
 INLINE_NUMBER = re.compile(rf"\(\s*\d+\s*\)|(?<![\w./])(?=\d{{1,3}}{NUMBERED_MARKER})", re.I)
 DEBT_HEADING = re.compile(r"^[*_\"«]*(?:список\s+должников\b|должники\b|долг\b)[*_\"»]*[\s:：.–—-]*", re.I)
 RESULT_HEADING = re.compile(r"^результат(?: выполнения)?\s*:?$", re.I)
-BULLET_LINE = re.compile(r"^[-–—•●▪*]\s+")
 CLASS_COUNT = re.compile(r"\s*\(\s*\d+\s*(?:чел(?:овек[а]?)?\.?|участник\w*)?\s*\)\s*:?$", re.I)
 
 
@@ -44,7 +41,7 @@ def task_lines(value):
     if not isinstance(value, str):
         return []
     parser = TaskText()
-    parser.feed(unescape(value))
+    parser.feed(unescape(value).translate(str.maketrans("", "", "\u200b\u200e\u200f\ufeff")))
     parser.close()
     lines = []
     for row in "".join(parser.parts).splitlines():
@@ -72,7 +69,9 @@ def roster_blocks(value, grade="", *, initial_heading=""):
     def finish():
         plain_names = (not marked and len(rows) >= 2 and not parse_people(rows).unrecognized
                        and all(len(row.split()) >= 2 for row in rows))
-        numbered_roster = marked and first_number in (0, 1) and not (
+        numbered_roster = marked and (first_number in (0, 1) or (
+            len(rows) >= 2 and not parse_people(rows).unrecognized
+        )) and not (
             len(rows) == 1 and NOTE_EVENT.search(normalize(rows[0]))
         )
         if rows and (heading or numbered_roster or plain_names):
@@ -100,25 +99,27 @@ def roster_blocks(value, grade="", *, initial_heading=""):
                 continue
         if not rows and RESULT_HEADING.fullmatch(line):
             continue
-        numbered = NUMBERED_LINE.match(line) or COMPACT_NUMBERED_LINE.match(line)
         bullet = BULLET_LINE.match(line)
+        if bullet:
+            line = line[bullet.end():]
+        numbered = NUMBERED.match(line)
+        number = int(numbered[1] or numbered[2]) if numbered else 0
         if numbered or bullet:
-            if numbered and int(numbered[1]) <= last_number:
+            if numbered and number <= last_number and not heading:
                 finish()
                 rows, heading, marked = [], "", False
             elif rows and not marked:
                 continues_numbering = (
-                    heading and numbered and int(numbered[1]) == len(rows) + 1
+                    heading and numbered and number == len(rows) + 1
                     and not parse_people(rows).unrecognized
                 )
                 if not continues_numbering:
                     rows = []
             if not marked:
-                first_number = int(numbered[1]) if numbered else 0
+                first_number = number
             marked = True
-            last_number = int(numbered[1]) if numbered else 0
-            marker = bullet or numbered
-            rows.append(line[marker.end():].strip())
+            last_number = number
+            rows.append(line[numbered.end():].strip() if numbered else line)
         elif not marked and (heading or not parse_people([line]).unrecognized):
             rows.append(line)
         else:
@@ -128,15 +129,17 @@ def roster_blocks(value, grade="", *, initial_heading=""):
     return tuple(blocks)
 
 
-def parse_pasted_people(value):
+def parse_pasted_people(value, *, grade=None):
     """Read the rows of one manually supplied roster, keeping ambiguous entries."""
     rows = []
     for line in task_lines(value):
         if not rows:
             if debt := DEBT_HEADING.match(line):
                 line = line[debt.end():]
-            elif ORDER_TASK.match(line) or class_key(CLASS_COUNT.sub("", line).rstrip(" :")):
-                continue
+            else:
+                heading_grade = class_key(CLASS_COUNT.sub("", line).rstrip(" :"))
+                if ORDER_TASK.search(normalize(line)) or (heading_grade and grade in (None, heading_grade)):
+                    continue
         if line:
             rows.append(BULLET_LINE.sub("", line))
     if normalize("\n".join(rows)).strip(" .") in EMPTY_DEBT:
