@@ -9,7 +9,8 @@ Push-Location $PSScriptRoot
 try {
     $env:PYTHONPATH = Join-Path $PSScriptRoot ".build\crm-packages"
     if (-not (Test-Path (Join-Path $env:PYTHONPATH "PyInstaller\__main__.py")) -or
-        -not (Test-Path (Join-Path $env:PYTHONPATH "playwright\driver\node.exe"))) {
+        -not (Test-Path (Join-Path $env:PYTHONPATH "playwright\driver\node.exe")) -or
+        -not (Test-Path (Join-Path $env:PYTHONPATH "PySide6\QtWidgets.pyd"))) {
         & $Python -m pip install --target $env:PYTHONPATH -r requirements.txt PyInstaller==6.19.0
         if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
     }
@@ -17,7 +18,7 @@ try {
     $versionFile = Join-Path $PSScriptRoot "VERSION"
     $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati",
                  "--collect-data", "playwright", "--add-data", "${versionFile}:.", "--workpath", ".build\work-crm",
-                 "--specpath", ".build", "--distpath", $OutputDirectory, "app.py")
+                 "--specpath", ".build", "--distpath", $OutputDirectory, "qt_preview.py")
     & $Python -S -m PyInstaller @options
     if ($LASTEXITCODE -ne 0) { throw "Windows build failed." }
 }
