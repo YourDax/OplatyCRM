@@ -5,8 +5,8 @@ from threading import Event
 from unittest.mock import patch
 
 try:
-    from PySide6.QtCore import QDate, Qt, QTimer
-    from PySide6.QtGui import QPalette
+    from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTimer, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QPalette
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton
 except ModuleNotFoundError as error:
@@ -80,6 +80,46 @@ class QtMigrationTests(unittest.TestCase):
                 self.assertEqual(window.version_button.text(), f"v{updater.VERSION}")
                 self.assertIn(updater.VERSION, window.windowTitle())
                 self.assertLess(window.version_button.geometry().right(), window.hero.width())
+
+    def test_welcome_import_and_saved_theme(self):
+        window = Preview()
+        self.addCleanup(window.close)
+        self.addCleanup(window.shutdown)
+        window.show()
+        window.date.setDate(QDate(2026, 11, 30))
+        self.assertEqual(window.theme_picker.currentData(), "fir")
+        self.assertTrue(window.upload_banner.isVisible())
+        with patch("qt_preview.QFileDialog.getOpenFileName", return_value=("", "")) as chooser:
+            window.upload_banner.setFocus()
+            QTest.keyClick(window.upload_banner, Qt.Key.Key_Space)
+            chooser.assert_called_once()
+
+        payload = QMimeData()
+        pos = QPointF(window.upload_banner.mapTo(window, window.upload_banner.rect().center()))
+        actions = Qt.DropAction.CopyAction
+        buttons = Qt.MouseButton.LeftButton
+        modifiers = Qt.KeyboardModifier.NoModifier
+        payload.setUrls([QUrl("https://example.com/report.xlsx")])
+        blocked = QDragEnterEvent(pos, actions, payload, buttons, modifiers)
+        QApplication.sendEvent(window, blocked)
+        self.assertFalse(blocked.isAccepted())
+        payload.setUrls([QUrl.fromLocalFile(str(self.path))])
+        enter = QDragEnterEvent(pos, actions, payload, buttons, modifiers)
+        move = QDragMoveEvent(pos + QPointF(1, 0), actions, payload, buttons, modifiers)
+        drop = QDropEvent(pos, actions, payload, buttons, modifiers)
+        for event in (enter, move, drop):
+            QApplication.sendEvent(window, event)
+            self.assertTrue(event.isAccepted())
+        self.wait_for(window.open_file)
+        self.assertEqual(window.source_path, self.path)
+        self.assertFalse(window.upload_banner.isVisible())
+
+        target = window.theme_picker.findData("frost")
+        window.theme_picker.activated.emit(target)
+        reopened = Preview()
+        self.addCleanup(reopened.close)
+        self.addCleanup(reopened.shutdown)
+        self.assertEqual(reopened.theme_picker.currentData(), "frost")
 
     def submit_editor(self, widget_type, values):
         dialog = self.app.activeModalWidget()

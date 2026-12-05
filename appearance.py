@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import cos, sin, tau
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -71,31 +71,41 @@ SCHEMES = {
         done="#DAEEDF", done_group="#C5E5D1", done_text="#30533D", warning="#FFF0D0",
         warning_text="#68430E", disabled="#F0E2EB", disabled_text="#70546A", scroll="#E3C5D7",
     )),
-    "fir": ("Ёлка", Palette(
-        canvas="#EDF0E6", surface="#FFFCF3", text="#263B32", muted="#52675B",
-        title="#173D30", header="#103D32", header_text="#FFF9E8", header_muted="#F7D589",
-        border="#B7C7B5", stripe="#F4F4E9", hover="#E5EDE1", accent="#A02E46",
-        accent_hover="#85233B", on_accent="#FFFFFF", selection="#D7EBD9", group="#E4EFE1",
-        done="#D7EFDD", done_group="#B8DFC4", done_text="#164D32", warning="#FDE9BE",
-        warning_text="#65400E", disabled="#E3E9DF", disabled_text="#52675B", scroll="#C5D6C5",
+    "fir": ("Еловый праздник", Palette(
+        canvas="#0C211B", surface="#142E25", text="#FFF3DC", muted="#C4D2BC",
+        title="#FFF3DC", header="#142E25", header_text="#FFF3DC", header_muted="#D3DDC8",
+        border="#57745E", stripe="#19392D", hover="#1C3E32", accent="#F3CE83",
+        accent_hover="#FFE0A2", on_accent="#242214", selection="#385746", group="#213E33",
+        done="#234A38", done_group="#295640", done_text="#A7E8BB", warning="#41351F",
+        warning_text="#FFDD96", disabled="#263C32", disabled_text="#A4B9A7", scroll="#57745E",
     )),
-    "frost": ("Мороз", Palette(
-        canvas="#EAF3FA", surface="#F8FCFF", text="#243D57", muted="#4C657C",
-        title="#173650", header="#244B70", header_text="#F8FCFF", header_muted="#B5E4F6",
-        border="#B5CBDC", stripe="#EFF6FC", hover="#E0EEF9", accent="#365D9A",
-        accent_hover="#294B82", on_accent="#FFFFFF", selection="#D8E9FC", group="#E5F0FB",
-        done="#DAEFEA", done_group="#BDE3D9", done_text="#214D43", warning="#F9ECD2",
-        warning_text="#654519", disabled="#E2ECF4", disabled_text="#4C657C", scroll="#C2D9EC",
+    "frost": ("Морозное утро", Palette(
+        canvas="#E8F2F6", surface="#FBFEFF", text="#17354B", muted="#405D72",
+        title="#17354B", header="#133853", header_text="#F4FBFF", header_muted="#E1F3FA",
+        border="#8CAEBE", stripe="#E9F4F8", hover="#E3F2F8", accent="#155E79",
+        accent_hover="#104C63", on_accent="#FFFFFF", selection="#C9E5F0", group="#E0F0F6",
+        done="#DAEFEA", done_group="#BDE3D9", done_text="#20694F", warning="#FFF1D2",
+        warning_text="#734F10", disabled="#E2ECF4", disabled_text="#4D697D", scroll="#A6C6D5",
     )),
-    "new_year_night": ("Новогодняя ночь", Palette(
-        canvas="#19182A", surface="#25233A", text="#F3EDF9", muted="#C4B9D7",
-        title="#FFF5ED", header="#211836", header_text="#FFF5ED", header_muted="#FFD998",
-        border="#5F5676", stripe="#302C47", hover="#413859", accent="#F3C46D",
-        accent_hover="#FFD990", on_accent="#312039", selection="#4B3F66", group="#39314E",
-        done="#244B42", done_group="#285D4F", done_text="#CAF4DF", warning="#523C31",
-        warning_text="#FFE2A9", disabled="#39334A", disabled_text="#C4B9D7", scroll="#61577C",
+    "new_year_night": ("Полярная ночь", Palette(
+        canvas="#11152A", surface="#1B223D", text="#F1F3FF", muted="#C6CEE8",
+        title="#F6F2FF", header="#19233D", header_text="#F6F2FF", header_muted="#DADEFA",
+        border="#596E9A", stripe="#232E4C", hover="#283558", accent="#B7CFFF",
+        accent_hover="#D6E3FF", on_accent="#141D38", selection="#394971", group="#263552",
+        done="#244B42", done_group="#285D4F", done_text="#CAF4DF", warning="#433448",
+        warning_text="#F9D595", disabled="#2B3654", disabled_text="#AAB8DF", scroll="#596E9A",
     )),
 }
+
+LIGHT = replace(SCHEMES["teal"][1], canvas="#EFEFEC", surface="#FFFFFF", text="#1C1C1C",
+                title="#1C1C1C", muted="#5F5F5C", header="#F6F6F4", header_text="#1C1C1C",
+                header_muted="#5F5F5C", border="#C6C6C1", stripe="#F6F6F4", hover="#F3F5F8",
+                accent="#1D5FA8", accent_hover="#174D8A", selection="#E6EDF6")
+DARK = replace(SCHEMES["graphite"][1], canvas="#18191B", surface="#212225", text="#E6E6E3",
+               title="#E6E6E3", muted="#B0B0AC", header="#26272B", header_text="#E6E6E3",
+               header_muted="#B0B0AC", border="#55565E", stripe="#26272B", hover="#2A2D33",
+               accent="#6AA2E0", accent_hover="#91BBED", selection="#334863")
+SCHEMES.update({"system": ("Как в системе", LIGHT), "light": ("Светлая", LIGHT), "dark": ("Тёмная", DARK)})
 
 HOLIDAY_EMOJI = {"fir": "🎄", "frost": "❄️", "new_year_night": "✨"}
 HOLIDAY_PATTERNS = {
@@ -125,18 +135,18 @@ class Appearance:
         return f"{emoji}  Оплаты по школам" if emoji else "Оплаты по школам"
 
 
-def load_appearance(path: Path) -> Appearance:
+def load_appearance(path: Path, *, default: Appearance = Appearance()) -> Appearance:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return Appearance()
+        return default
     if not isinstance(data, dict):
-        return Appearance()
+        return default
     design = data.get("design")
     scheme = data.get("scheme")
     return Appearance(
-        design if design in ("modern", "classic") else "modern",
-        scheme if isinstance(scheme, str) and scheme in SCHEMES else "teal",
+        design if design in ("modern", "classic") else default.design,
+        scheme if isinstance(scheme, str) and scheme in SCHEMES else default.scheme,
     )
 
 

@@ -1,8 +1,8 @@
 from math import cos, sin, tau
 
-from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QFrame, QTreeView
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QTreeView, QVBoxLayout
 
 from appearance import HOLIDAY_PATTERNS
 
@@ -14,6 +14,124 @@ TREE = (
 )
 SPARKLE = ((0, -0.95), (0.19, -0.19), (0.72, 0), (0.19, 0.19),
            (0, 0.95), (-0.19, 0.19), (-0.72, 0), (-0.19, -0.19))
+FESTIVE_COLORS = {
+    "fir": ("#29523C", "#F3CE83", "#D56F78"),
+    "new_year_night": ("#43396C", "#B7D5FF", "#D7ADF7"),
+    "frost": ("#21617A", "#D3F0FF", "#A2DACB"),
+}
+
+
+def paint_banner(paint, rect, appearance, *, focused=False, startup=False):
+    palette = appearance.palette
+    festive = FESTIVE_COLORS.get(appearance.scheme)
+    paint.setRenderHint(QPainter.RenderHint.Antialiasing)
+    bounds = QRectF(rect).adjusted(1, 1, -1, -1)
+    frame = QPainterPath()
+    frame.addRoundedRect(bounds, 9, 9)
+    gradient = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
+    gradient.setColorAt(0, QColor(palette.header if festive or startup else palette.surface))
+    gradient.setColorAt(1, QColor(festive[0] if festive else palette.header if startup else palette.stripe))
+    paint.fillPath(frame, gradient)
+    paint.setPen(QPen(QColor(festive[1] if focused and festive else
+                             palette.accent if focused else palette.border), 2 if focused else 1))
+    paint.drawPath(frame)
+    if not festive:
+        return
+    paint.save()
+    paint.setClipPath(frame)
+    width, height = bounds.width(), bounds.height()
+    positions = ((.85, .27, 8), (.92, .56, 5)) if startup else (
+        (.13, .36, 12), (.21, .64, 5), (.80, .28, 5), (.87, .60, 10))
+    for index, (x, y, radius) in enumerate(positions):
+        cx, cy = bounds.left() + width * x, bounds.top() + height * y
+        color = QColor(festive[1 + index % 2])
+        color.setAlphaF(.75)
+        if appearance.scheme == "frost":
+            paint.setPen(QPen(color, 1.4))
+            for arm in range(3):
+                dx, dy = radius * cos(arm * tau / 6), radius * sin(arm * tau / 6)
+                paint.drawLine(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
+        else:
+            paint.setPen(Qt.PenStyle.NoPen)
+            paint.setBrush(color)
+            paint.drawPolygon(QPolygonF([QPointF(cx + dx * radius, cy + dy * radius) for dx, dy in SPARKLE]))
+    paint.restore()
+
+
+class UploadBanner(QPushButton):
+    prompt = "Перетащите сюда выгрузку оплат .xlsx"
+
+    def __init__(self):
+        super().__init__(self.prompt)
+        self.setObjectName("uploadBanner")
+        self.setAccessibleName("Загрузить выгрузку оплат Excel")
+        self.setAccessibleDescription(self.prompt + " или нажмите, чтобы выбрать файл")
+        self.setFixedHeight(132)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.appearance = None
+        self.dragging = False
+
+    def set_appearance(self, appearance):
+        self.appearance = appearance
+        self.update()
+
+    def paintEvent(self, event):
+        if self.appearance is None:
+            super().paintEvent(event)
+            return
+        with QPainter(self) as paint:
+            paint_banner(paint, self.rect(), self.appearance,
+                         focused=self.isEnabled() and (self.dragging or self.hasFocus() or self.underMouse()))
+            palette = self.appearance.palette
+            festive = self.appearance.scheme in FESTIVE_COLORS
+            paint.setPen(QColor(palette.header_text if festive else palette.title))
+            paint.setFont(QFont("Segoe UI", 15, QFont.Weight.DemiBold))
+            title = self.prompt if self.isEnabled() else "Читаю Excel…"
+            center = self.height() / 2
+            paint.drawText(QRectF(0, center - 25, self.width(), 32), Qt.AlignmentFlag.AlignCenter, title)
+            if self.isEnabled():
+                paint.setPen(QColor(palette.header_muted if festive else palette.muted))
+                paint.setFont(QFont("Segoe UI", 10))
+                paint.drawText(QRectF(0, center + 7, self.width(), 28), Qt.AlignmentFlag.AlignCenter,
+                               "или нажмите, чтобы выбрать файл")
+
+
+class StartupSplash(QDialog):
+    def __init__(self, appearance, icon):
+        super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint)
+        self.appearance = appearance
+        self.setWindowTitle("Оплаты по школам")
+        self.setFixedSize(460, 142)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(25, 16, 25, 16)
+        layout.setSpacing(18)
+        badge = QLabel()
+        badge.setPixmap(icon.pixmap(62, 62))
+        layout.addWidget(badge)
+        copy = QVBoxLayout()
+        copy.setSpacing(2)
+        copy.addStretch()
+        palette = appearance.palette
+        title = QLabel("Оплаты по школам")
+        title.setFont(QFont("Segoe UI", 18, QFont.Weight.DemiBold))
+        title.setStyleSheet(f"color: {palette.header_text}")
+        copy.addWidget(title)
+        subtitle = QLabel("Ежедневная сверка оплат из Excel")
+        subtitle.setStyleSheet(f"color: {palette.header_muted}")
+        copy.addWidget(subtitle)
+        copy.addSpacing(9)
+        self.status = QLabel("Проверяю обновления…")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet(f"color: {palette.header_muted}")
+        copy.addWidget(self.status)
+        copy.addStretch()
+        layout.addLayout(copy, 1)
+
+    def paintEvent(self, event):
+        with QPainter(self) as paint:
+            paint_banner(paint, self.rect(), self.appearance, startup=True)
 
 
 def pattern_tile(appearance, *, header, scale):
@@ -27,7 +145,7 @@ def pattern_tile(appearance, *, header, scale):
     tile.fill(Qt.GlobalColor.transparent)
     paint = QPainter(tile)
     paint.setRenderHint(QPainter.RenderHint.Antialiasing)
-    opacity = 0.43 if header else 0.23
+    opacity = 0.18 if header else 0.13
     for row in range(1 if header else 4):
         offset = spacing // 2 if row % 2 else spacing // 3
         for column in range(12):

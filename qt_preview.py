@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QTreeView, QVBoxLayout, QWidget,
 )
 
-from appearance import Appearance, HOLIDAY_EMOJI, SCHEMES, load_appearance, save_appearance
+from appearance import Appearance, SCHEMES, load_appearance, save_appearance
 from class_progress import ClassProgress
 from crm_browser import BrowserCrm, BrowserError, CrmRefreshCancelled, CrmSnapshot
 from excel_report import save_report
@@ -30,12 +30,29 @@ from payment_mode import (
 )
 import updater
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments, key as payment_key, read_payments
-from qt_appearance import HolidayHeader, SchoolsTree
+from qt_appearance import FESTIVE_COLORS, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner
 from qt_editing import QtEditing
 from reconciliation import (
     SCHOOL_NAMES_KEY, load_mappings, load_school_aliases, mapping_key, normalize, reconcile,
     save_mappings, save_school_aliases,
 )
+
+
+ICON_PATH = Path(__file__).with_name("oplati.ico")
+
+
+def load_qt_appearance(profile, local):
+    settings = profile / "appearance.json"
+    if not settings.is_file():
+        settings = local / "Oplati" / "appearance.json"
+    return load_appearance(settings, default=Appearance(scheme="fir"))
+
+
+def resolve_qt_appearance(appearance):
+    if appearance.scheme == "system":
+        dark = QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+        return replace(appearance, scheme="dark" if dark else "light")
+    return appearance
 
 
 class ActionRow(QWidget):
@@ -144,6 +161,7 @@ class Preview(QMainWindow, QtEditing):
         self.setWindowTitle("Oplati — прототип Qt")
         self.resize(1290, 755)
         self.setMinimumSize(980, 590)
+        self.setAcceptDrops(True)
         self.source = None
         self.demo_enabled = not self.release_build()
         self.browser_connected = False
@@ -179,10 +197,7 @@ class Preview(QMainWindow, QtEditing):
         self.mode_path = profile / "payment-mode.txt"
         self.tariff_path = profile / "payment-tariffs.json"
         self.tariff_settings = load_tariffs(self.tariff_path)
-        appearance_path = self.own_appearance_path
-        if not appearance_path.is_file():
-            appearance_path = local / "Oplati" / "appearance.json"
-        self.appearance = load_appearance(appearance_path)
+        self.appearance = load_qt_appearance(profile, local)
         self.source_path = None
         self.marked = set()
         self.saved = None
@@ -197,6 +212,9 @@ class Preview(QMainWindow, QtEditing):
         self.hero.setObjectName("hero")
         outer.addWidget(self.hero)
         self.hero_layout = QHBoxLayout(self.hero)
+        brand = QLabel()
+        brand.setPixmap(QIcon(str(ICON_PATH)).pixmap(32, 32))
+        self.hero_layout.addWidget(brand)
         heading = QVBoxLayout()
         heading.setSpacing(0)
         self.title = QLabel()
@@ -214,6 +232,23 @@ class Preview(QMainWindow, QtEditing):
             self.mode_buttons[mode] = button
             self.hero_layout.addWidget(button)
         self.current_mode = load_payment_mode(self.mode_path)
+        theme_label = QLabel("Тема")
+        theme_label.setObjectName("heroSubtitle")
+        self.theme_picker = QComboBox()
+        self.theme_picker.setAccessibleName("Тема оформления")
+        for key in ("fir", "new_year_night", "frost"):
+            self.theme_picker.addItem(SCHEMES[key][0], key)
+        self.theme_picker.insertSeparator(self.theme_picker.count())
+        for key in ("system", "light", "dark"):
+            self.theme_picker.addItem(SCHEMES[key][0], key)
+        self.theme_picker.insertSeparator(self.theme_picker.count())
+        for key, (title, _) in SCHEMES.items():
+            if self.theme_picker.findData(key) == -1:
+                self.theme_picker.addItem(title, key)
+        self.theme_picker.activated.connect(self.select_theme)
+        theme_label.setBuddy(self.theme_picker)
+        self.hero_layout.addWidget(theme_label)
+        self.hero_layout.addWidget(self.theme_picker)
         self.version_button = self.button(f"v{updater.VERSION}", self.check_updates)
         self.version_button.setObjectName("appVersion")
         self.version_button.setAccessibleName(f"Версия v{updater.VERSION}. Проверить обновления")
@@ -228,6 +263,9 @@ class Preview(QMainWindow, QtEditing):
         body = QWidget()
         outer.addWidget(body, 1)
         self.body_layout = QVBoxLayout(body)
+        self.upload_banner = UploadBanner()
+        self.upload_banner.clicked.connect(self.choose_file)
+        self.body_layout.addWidget(self.upload_banner)
         self.toolbar = QFrame()
         self.toolbar.setObjectName("panel")
         self.body_layout.addWidget(self.toolbar)
@@ -262,8 +300,10 @@ class Preview(QMainWindow, QtEditing):
         self.alias_button = self.button("Сокращения школ…", self.edit_aliases)
         self.compare_button = self.button("Сверка с должниками", self.show_comparison)
 
-        metrics = QHBoxLayout()
-        self.body_layout.addLayout(metrics)
+        self.metrics = QWidget()
+        metrics = QHBoxLayout(self.metrics)
+        metrics.setContentsMargins(0, 0, 0, 0)
+        self.body_layout.addWidget(self.metrics)
         self.metric_values = []
         self.metric_layouts = []
         for caption in ("Школы", "Классы и группы", "Оплаты", "Сумма за день"):
@@ -280,7 +320,7 @@ class Preview(QMainWindow, QtEditing):
             self.metric_values.append(value)
             self.metric_layouts.append(metric_layout)
 
-        split = QSplitter()
+        self.workspace = split = QSplitter()
         self.body_layout.addWidget(split, 1)
         school_panel = QFrame()
         school_panel.setObjectName("panel")
@@ -430,12 +470,17 @@ class Preview(QMainWindow, QtEditing):
         split.setSizes([270, 1020])
         self.footer = QLabel()
         self.footer.setObjectName("muted")
-        footer = QHBoxLayout()
+        self.footer_bar = QWidget()
+        footer = QHBoxLayout(self.footer_bar)
+        footer.setContentsMargins(0, 0, 0, 0)
         footer.addWidget(self.footer, 1)
         self.warnings_button = self.button("Предупреждения", self.show_warnings)
         footer.addWidget(self.warnings_button)
-        self.body_layout.addLayout(footer)
+        self.body_layout.addWidget(self.footer_bar)
+        self.welcome_space = QWidget()
+        self.body_layout.addWidget(self.welcome_space, 1)
         self.apply_appearance()
+        QApplication.styleHints().colorSchemeChanged.connect(self.system_theme_changed)
         self.refresh()
 
     @staticmethod
@@ -465,8 +510,10 @@ class Preview(QMainWindow, QtEditing):
             self.connect_crm(manual=False)
 
     def apply_appearance(self):
-        palette = self.appearance.palette
+        resolved = resolve_qt_appearance(self.appearance)
+        palette = resolved.palette
         modern = self.appearance.modern
+        festive = FESTIVE_COLORS.get(self.appearance.scheme)
         colors = QPalette()
         for role, color in {
             QPalette.ColorRole.Window: palette.canvas,
@@ -491,8 +538,10 @@ class Preview(QMainWindow, QtEditing):
         self.payments.warning = QColor(palette.warning)
         self.payments.warning_text = QColor(palette.warning_text)
         self.payment_table.viewport().update()
-        self.title.setText(self.appearance.window_heading)
-        self.trim.setVisible(self.appearance.scheme in HOLIDAY_EMOJI)
+        self.title.setText("Оплаты по школам")
+        self.theme_picker.setCurrentIndex(self.theme_picker.findData(self.appearance.scheme))
+        self.trim.setVisible(festive is not None)
+        self.upload_banner.set_appearance(resolved)
         self.hero.set_appearance(self.appearance)
         self.schools.set_appearance(self.appearance)
         self.apply_window_layout()
@@ -500,17 +549,20 @@ class Preview(QMainWindow, QtEditing):
         self.open_file.setObjectName("")
         self.export.setObjectName("")
         accent.setObjectName("accent")
+        trim = (f"qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 transparent, "
+                f"stop:0.35 {festive[1]}, stop:0.67 {festive[2]}, stop:1 transparent)"
+                if festive else palette.accent)
         self.setStyleSheet(f"""
             QWidget {{ font: 10pt "Segoe UI"; color: {palette.text}; }}
             #canvas, QDialog, QMessageBox, QMenu {{ background: {palette.canvas}; }}
-            #panel, QTabWidget::pane {{ background: {palette.surface}; }}
+            #panel, QTabWidget::pane {{ background: {palette.surface}; border-radius: {8 if festive else 0}px; }}
             #hero {{ background: {palette.header}; }}
             #heroTitle {{ color: {palette.header_text}; font: 600 {18 if modern else 22}pt "Segoe UI"; }}
             #heroSubtitle {{ color: {palette.header_muted}; }}
             #appVersion {{ color: {palette.on_accent}; background: {palette.accent};
                 border: 1px solid {palette.accent}; border-radius: 6px; font-weight: 600; padding: 3px 9px; }}
             #appVersion:hover, #appVersion:focus {{ background: {palette.accent_hover}; border-color: {palette.on_accent}; }}
-            #trim {{ background: {palette.accent}; }}
+            #trim {{ background: {trim}; }}
             #muted {{ color: {palette.muted}; }}
             #sectionTitle {{ color: {palette.title}; font: 600 14pt "Segoe UI"; }}
             #value {{ color: {palette.title}; font: 600 {13 if modern else 17}pt "Segoe UI"; }}
@@ -522,6 +574,11 @@ class Preview(QMainWindow, QtEditing):
             QHeaderView::section, QTabBar::tab {{
                 background: {palette.stripe}; border: 1px solid {palette.border}; padding: 4px 8px;
             }}
+            QComboBox {{
+                background: {palette.surface}; border: 1px solid {palette.border};
+                border-radius: 5px; padding: 4px 20px 4px 8px; min-height: 22px;
+            }}
+            QComboBox:focus {{ border-color: {palette.accent}; }}
             QPushButton {{
                 background: {palette.stripe}; border: 1px solid {palette.border};
                 border-radius: 5px; padding: 4px 9px; min-height: 22px;
@@ -529,6 +586,8 @@ class Preview(QMainWindow, QtEditing):
             QPushButton#primaryAction {{
                 font-weight: 600; min-height: 26px;
             }}
+            QPushButton#uploadBanner {{ min-height: 132px; max-height: 132px; padding: 0; border: 0; }}
+            QPushButton#uploadBanner:focus {{ padding: 0; border: 0; }}
             QAbstractItemView::item:selected, QMenu::item:selected {{
                 background: {palette.selection}; color: {palette.text};
             }}
@@ -604,6 +663,23 @@ class Preview(QMainWindow, QtEditing):
 
     def show_update_notice(self, message):
         self.statusBar().showMessage(message, 15000)
+
+    def select_theme(self, index):
+        scheme = self.theme_picker.itemData(index)
+        if scheme not in SCHEMES:
+            return
+        selected = replace(self.appearance, scheme=scheme)
+        try:
+            save_appearance(self.own_appearance_path, selected)
+        except OSError as error:
+            QMessageBox.warning(self, "Настройки", str(error))
+        else:
+            self.appearance = selected
+        self.apply_appearance()
+
+    def system_theme_changed(self):
+        if self.appearance.scheme == "system":
+            self.apply_appearance()
 
     def check_updates(self):
         self.version_button.setEnabled(False)
@@ -1368,8 +1444,47 @@ class Preview(QMainWindow, QtEditing):
         if path:
             self.load_file(Path(path))
 
+    def dropped_workbook(self, mime):
+        urls = mime.urls()
+        if self.open_file.isEnabled() and len(urls) == 1 and urls[0].isLocalFile():
+            path = Path(urls[0].toLocalFile())
+            if path.suffix.casefold() == ".xlsx" and path.is_file():
+                return path
+        return None
+
+    def dragEnterEvent(self, event):
+        self.upload_banner.dragging = self.dropped_workbook(event.mimeData()) is not None
+        self.upload_banner.update()
+        if self.upload_banner.dragging:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.upload_banner.dragging = False
+        self.upload_banner.update()
+        event.accept()
+
+    def dragMoveEvent(self, event):
+        if self.upload_banner.dragging:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        self.upload_banner.dragging = False
+        self.upload_banner.update()
+        if path := self.dropped_workbook(event.mimeData()):
+            event.acceptProposedAction()
+            self.load_file(path)
+        else:
+            event.ignore()
+
     def load_file(self, path):
+        if not self.open_file.isEnabled():
+            return
         self.open_file.setEnabled(False)
+        self.upload_banner.setEnabled(False)
         self.history.setEnabled(False)
         self.statusBar().showMessage("Читаю Excel…")
         future = self.executor.submit(read_payments, path)
@@ -1378,6 +1493,7 @@ class Preview(QMainWindow, QtEditing):
     def finish_import(self, result):
         path, future = result
         self.open_file.setEnabled(True)
+        self.upload_banner.setEnabled(True)
         self.history.setEnabled(True)
         self.statusBar().clearMessage()
         try:
@@ -1438,6 +1554,14 @@ class Preview(QMainWindow, QtEditing):
             self.set_crm_status("Подключите или обновите amoCRM для сверки с должниками.")
         self.file_label.setText(self.source_path.name if self.source_path else
                                 "Демонстрационные данные" if self.demo_enabled else "Файл Excel не выбран")
+        has_report = self.source is not None or self.demo_enabled
+        self.upload_banner.setVisible(self.source_path is None)
+        self.open_file.setVisible(has_report)
+        self.file_label.setVisible(has_report)
+        self.metrics.setVisible(has_report)
+        self.workspace.setVisible(has_report)
+        self.footer_bar.setVisible(has_report)
+        self.welcome_space.setVisible(not has_report)
         self.footer.setText(f"Оплат: {report.count}  ·  {money(report.total)}")
         self.export.setEnabled(self.source is not None)
         self.open_report_button.setEnabled(False)
@@ -1557,7 +1681,7 @@ class Preview(QMainWindow, QtEditing):
 
 def main():
     app = QApplication(sys.argv)
-    app.setWindowIcon(QIcon(str(Path(__file__).with_name("oplati.ico"))))
+    app.setWindowIcon(QIcon(str(ICON_PATH)))
     release = Preview.release_build()
     launch = os.environ.pop(updater.LAUNCH_ENV, None) if release else None
     replacement = os.environ.pop(updater.REPLACE_ENV, None) if release else None
@@ -1588,18 +1712,12 @@ def main():
             window.load_file(initial)
 
     if release and not launch:
-        status = QDialog()
-        status.setWindowTitle("Оплаты по школам")
-        status.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
-        status.setFixedSize(390, 100)
-        layout = QVBoxLayout(status)
-        label = QLabel("Проверяю обновления…")
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(label)
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        appearance = resolve_qt_appearance(load_qt_appearance(local / "Oplati", local))
+        status = StartupSplash(appearance, app.windowIcon())
         messages = SimpleQueue()
         errors = []
         pool = ThreadPoolExecutor(max_workers=1)
-        local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         result = pool.submit(updater.select_version, local / "Oplati" / "updates", sys.argv[1:],
                              messages.put, Path(sys.executable), report_error=errors.append)
         pool.shutdown(wait=False)
@@ -1607,7 +1725,7 @@ def main():
         def poll():
             try:
                 while True:
-                    label.setText(messages.get_nowait())
+                    status.status.setText(messages.get_nowait())
             except Empty:
                 pass
             if not result.done():
