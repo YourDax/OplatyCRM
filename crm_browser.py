@@ -767,7 +767,7 @@ class BrowserCrm:
         self.ensure_no_draft()
         current = self.read_card(original.id, opened=True, mode=mode)
         if current.debts != original.debts or current.as_deal() != original.as_deal():
-            return DebtUpdate(current, "Данные сделки изменились. Проверьте список должников и нажмите кнопку снова.")
+            return DebtUpdate(current, "Данные сделки изменились. Обновите amoCRM и проверьте список должников.")
         if len(current.debts) > 1:
             raise CrmError("В сделке несколько примечаний «Долг». Выберите нужное в браузере.")
         note = next(iter(current.debts), None)
@@ -781,7 +781,7 @@ class BrowserCrm:
             # Some browser sessions allow writes only through the card interface.
             draft = self.prepare_debt(current, text, mode=mode, tab=tab)
             if not draft.prepared:
-                return DebtUpdate(draft.card, "Примечания изменились. Проверьте список должников и нажмите кнопку снова.")
+                return DebtUpdate(draft.card, "Примечания изменились. Обновите amoCRM и проверьте список должников.")
             self.save_debt_in_browser(tab, current, text)
         elif status is not None and 400 <= status < 500:
             raise CrmHttpError(status)

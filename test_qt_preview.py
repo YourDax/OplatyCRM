@@ -414,6 +414,11 @@ class QtMigrationTests(unittest.TestCase):
             window.connect_crm()
             self.wait_for(window.crm_button)
         self.assertEqual(window.class_view.debtors, ("Сидорова Анна",))
+        statuses = dict(window.payments.statuses)
+        reviews = dict(window.payments.reviews)
+        status_cell = window.payments.index(0, 3)
+        self.assertEqual(status_cell.data(), "Совпали имя и фамилия")
+        self.assertIsNone(status_cell.data(Qt.ItemDataRole.BackgroundRole))
         with patch.object(window.browser, "show_known_card") as open_card:
             window.open_deal.click()
             self.wait_for(window.write_debt_button)
@@ -425,6 +430,22 @@ class QtMigrationTests(unittest.TestCase):
             self.wait_for(window.crm_button)
             save.assert_called_once_with(card, remaining, mode=window.current_mode)
             self.assertEqual((updated,), window.snapshot.cards)
+        self.assertEqual(statuses, window.payments.statuses)
+        self.assertEqual(reviews, window.payments.reviews)
+        self.assertEqual(status_cell.data(), "Совпали имя и фамилия")
+        self.assertIsNone(status_cell.data(Qt.ItemDataRole.BackgroundRole))
+
+        # A local recalculation must still use the roster that produced the saved debt.
+        window.recompute_crm()
+        school = window.groups.index(0, 0)
+        window.schools.setCurrentIndex(school)
+        self.pick_class()
+        self.assertEqual(statuses, window.payments.statuses)
+        self.assertEqual(reviews, window.payments.reviews)
+        with patch.object(window.browser, "update_debt", return_value=DebtUpdate(updated, "Примечание уже содержит этот список.", True)) as save:
+            window.write_debt_button.click()
+            self.wait_for(window.crm_button)
+            save.assert_called_once_with(updated, remaining, mode=window.current_mode)
         for design in ("modern", "classic"):
             for scheme in SCHEMES:
                 with self.subTest(design=design, scheme=scheme):

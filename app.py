@@ -1707,8 +1707,8 @@ class PaymentsApp:
             if self.report is not report:
                 self.search_crm()
                 return
-            if result.card != original:
-                self.accept_snapshot(self.crm_snapshot.with_card(result.card), report, keep_confirmed=True)
+            if result.saved and result.card != original:
+                self.crm_snapshot = self.crm_snapshot.with_card(result.card)
             if not result.saved:
                 messagebox.showwarning("Проверьте список должников", result.message, parent=self.root)
             self.crm_label.set(result.message)

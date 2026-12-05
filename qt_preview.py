@@ -167,7 +167,7 @@ class Preview(QMainWindow, QtEditing):
         self.crm_finished.connect(self.finish_crm, Qt.ConnectionType.QueuedConnection)
         self.crm_action_finished.connect(self.finish_crm_action, Qt.ConnectionType.QueuedConnection)
         self.crm_startup_status.connect(self.show_crm_startup_status, Qt.ConnectionType.QueuedConnection)
-        self.snapshot = None
+        self.snapshot = self.reconciliation_snapshot = None
         self.crm_excluded = frozenset()
         self.comparison = None
         self.class_view = None
@@ -821,7 +821,7 @@ class Preview(QMainWindow, QtEditing):
         excluded = frozenset(self.marked)
         report = self.report_for_crm(excluded) if self.source is not None else None
         if report is not None and self.report.schools and not report.schools:
-            self.snapshot = None
+            self.snapshot = self.reconciliation_snapshot = None
             self.recompute_crm()
             self.set_crm_status("Все школы и классы обработаны.")
             self.select_group(self.schools.currentIndex(), QModelIndex())
@@ -892,7 +892,7 @@ class Preview(QMainWindow, QtEditing):
             elif snapshot is None:
                 message = "Войдите в открытом браузере, загрузите Excel и обновите amoCRM."
             else:
-                self.snapshot = snapshot
+                self.snapshot = self.reconciliation_snapshot = snapshot
                 self.crm_excluded = excluded
                 self.recompute_crm()
                 message = f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}"
@@ -911,9 +911,9 @@ class Preview(QMainWindow, QtEditing):
 
     def recompute_crm(self):
         self.comparison = None
-        if self.snapshot is None:
+        if self.reconciliation_snapshot is None:
             return
-        crm = self.snapshot.as_crm()
+        crm = self.reconciliation_snapshot.as_crm()
         report = self.report_for_crm(self.crm_excluded)
         aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
         mappings = load_mappings(self.mapping_path())
@@ -1040,10 +1040,9 @@ class Preview(QMainWindow, QtEditing):
         except Exception as error:
             self.set_crm_status(self.crm_error(error))
         else:
-            if scope == self.crm_scope() and snapshot is self.snapshot and update.card not in snapshot.cards:
+            if update.saved and scope == self.crm_scope() and snapshot is self.snapshot and update.card not in snapshot.cards:
+                # The saved debt is the result of this reconciliation, not its input.
                 self.snapshot = snapshot.with_card(update.card)
-                self.recompute_crm()
-                self.select_group(self.schools.currentIndex(), QModelIndex())
             self.set_crm_status(update.message)
         self.update_actions()
 
@@ -1120,7 +1119,7 @@ class Preview(QMainWindow, QtEditing):
             names.clear()
             aliases.update(updated)
             names.update(labels)
-            self.snapshot = None
+            self.snapshot = self.reconciliation_snapshot = None
             self.comparison = None
             self.saved = None
             self.open_report_button.setEnabled(False)
@@ -1156,7 +1155,7 @@ class Preview(QMainWindow, QtEditing):
         except OSError as error:
             QMessageBox.warning(self, "Сокращение школы", str(error))
             return
-        self.snapshot = None
+        self.snapshot = self.reconciliation_snapshot = None
         self.comparison = None
         self.saved = None
         self.open_report_button.setEnabled(False)
@@ -1204,7 +1203,7 @@ class Preview(QMainWindow, QtEditing):
             if not selected.isValid():
                 return
             row = self.comparison.rows[selected.row()]
-            deals = self.snapshot.as_crm().deals
+            deals = self.reconciliation_snapshot.as_crm().deals
             labels = [f"{deal.title} · {deal.deal_id}" for deal in deals]
             if not labels:
                 return
@@ -1423,7 +1422,7 @@ class Preview(QMainWindow, QtEditing):
             )) for school in report.schools
         ))
         if not preserve_crm:
-            self.snapshot = None
+            self.snapshot = self.reconciliation_snapshot = None
         self.recompute_crm()
         self.saved = None
         if self.crm_refresh is not None and self.crm_refresh_scope != self.crm_scope():
