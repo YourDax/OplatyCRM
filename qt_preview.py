@@ -45,7 +45,7 @@ def load_qt_appearance(profile, local):
     settings = profile / "appearance.json"
     if not settings.is_file():
         settings = local / "Oplati" / "appearance.json"
-    return load_appearance(settings, default=Appearance(scheme="fir"))
+    return load_appearance(settings, default=Appearance(scheme="fir_dark"))
 
 
 def resolve_qt_appearance(appearance):
@@ -236,7 +236,7 @@ class Preview(QMainWindow, QtEditing):
         theme_label.setObjectName("heroSubtitle")
         self.theme_picker = QComboBox()
         self.theme_picker.setAccessibleName("Тема оформления")
-        for key in ("fir", "new_year_night", "frost"):
+        for key in ("fir_dark", "fir", "new_year_night", "frost"):
             self.theme_picker.addItem(SCHEMES[key][0], key)
         self.theme_picker.insertSeparator(self.theme_picker.count())
         for key in ("system", "light", "dark"):

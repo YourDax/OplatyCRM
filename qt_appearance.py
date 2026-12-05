@@ -15,7 +15,8 @@ TREE = (
 SPARKLE = ((0, -0.95), (0.19, -0.19), (0.72, 0), (0.19, 0.19),
            (0, 0.95), (-0.19, 0.19), (-0.72, 0), (-0.19, -0.19))
 FESTIVE_COLORS = {
-    "fir": ("#29523C", "#F3CE83", "#D56F78"),
+    "fir": ("#274D38", "#C5964E", "#A02E46"),
+    "fir_dark": ("#29523C", "#F3CE83", "#D56F78"),
     "new_year_night": ("#43396C", "#B7D5FF", "#D7ADF7"),
     "frost": ("#21617A", "#D3F0FF", "#A2DACB"),
 }
@@ -29,8 +30,10 @@ def paint_banner(paint, rect, appearance, *, focused=False, startup=False):
     frame = QPainterPath()
     frame.addRoundedRect(bounds, 9, 9)
     gradient = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
-    gradient.setColorAt(0, QColor(palette.header if festive or startup else palette.surface))
-    gradient.setColorAt(1, QColor(festive[0] if festive else palette.header if startup else palette.stripe))
+    dark_banner = startup or (festive and appearance.scheme != "fir")
+    gradient.setColorAt(0, QColor(palette.header if dark_banner else palette.surface))
+    gradient.setColorAt(1, QColor(festive[0] if festive and dark_banner else
+                                 palette.header if startup else palette.stripe))
     paint.fillPath(frame, gradient)
     paint.setPen(QPen(QColor(festive[1] if focused and festive else
                              palette.accent if focused else palette.border), 2 if focused else 1))
@@ -83,14 +86,14 @@ class UploadBanner(QPushButton):
             paint_banner(paint, self.rect(), self.appearance,
                          focused=self.isEnabled() and (self.dragging or self.hasFocus() or self.underMouse()))
             palette = self.appearance.palette
-            festive = self.appearance.scheme in FESTIVE_COLORS
-            paint.setPen(QColor(palette.header_text if festive else palette.title))
+            dark_banner = self.appearance.scheme in FESTIVE_COLORS and self.appearance.scheme != "fir"
+            paint.setPen(QColor(palette.header_text if dark_banner else palette.title))
             paint.setFont(QFont("Segoe UI", 15, QFont.Weight.DemiBold))
             title = self.prompt if self.isEnabled() else "Читаю Excel…"
             center = self.height() / 2
             paint.drawText(QRectF(0, center - 25, self.width(), 32), Qt.AlignmentFlag.AlignCenter, title)
             if self.isEnabled():
-                paint.setPen(QColor(palette.header_muted if festive else palette.muted))
+                paint.setPen(QColor(palette.header_muted if dark_banner else palette.muted))
                 paint.setFont(QFont("Segoe UI", 10))
                 paint.drawText(QRectF(0, center + 7, self.width(), 28), Qt.AlignmentFlag.AlignCenter,
                                "или нажмите, чтобы выбрать файл")

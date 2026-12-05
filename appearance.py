@@ -71,7 +71,15 @@ SCHEMES = {
         done="#DAEEDF", done_group="#C5E5D1", done_text="#30533D", warning="#FFF0D0",
         warning_text="#68430E", disabled="#F0E2EB", disabled_text="#70546A", scroll="#E3C5D7",
     )),
-    "fir": ("Еловый праздник", Palette(
+    "fir": ("Ёлка", Palette(
+        canvas="#EDF0E6", surface="#FFFCF3", text="#263B32", muted="#52675B",
+        title="#173D30", header="#103D32", header_text="#FFF9E8", header_muted="#F7D589",
+        border="#B7C7B5", stripe="#F4F4E9", hover="#E5EDE1", accent="#A02E46",
+        accent_hover="#85233B", on_accent="#FFFFFF", selection="#D7EBD9", group="#E4EFE1",
+        done="#D7EFDD", done_group="#B8DFC4", done_text="#164D32", warning="#FDE9BE",
+        warning_text="#65400E", disabled="#E3E9DF", disabled_text="#52675B", scroll="#C5D6C5",
+    )),
+    "fir_dark": ("Еловый праздник", Palette(
         canvas="#0C211B", surface="#142E25", text="#FFF3DC", muted="#C4D2BC",
         title="#FFF3DC", header="#142E25", header_text="#FFF3DC", header_muted="#D3DDC8",
         border="#57745E", stripe="#19392D", hover="#1C3E32", accent="#F3CE83",
@@ -107,9 +115,10 @@ DARK = replace(SCHEMES["graphite"][1], canvas="#18191B", surface="#212225", text
                accent="#6AA2E0", accent_hover="#91BBED", selection="#334863")
 SCHEMES.update({"system": ("Как в системе", LIGHT), "light": ("Светлая", LIGHT), "dark": ("Тёмная", DARK)})
 
-HOLIDAY_EMOJI = {"fir": "🎄", "frost": "❄️", "new_year_night": "✨"}
+HOLIDAY_EMOJI = {"fir": "🎄", "fir_dark": "🎄", "frost": "❄️", "new_year_night": "✨"}
 HOLIDAY_PATTERNS = {
     "fir": (("tree", "snow", "tree", "sparkle"), ("#308769", "#E8818B", "#F8C567")),
+    "fir_dark": (("tree", "snow", "tree", "sparkle"), ("#308769", "#E8818B", "#F8C567")),
     "frost": (("snow", "tree", "snow", "sparkle"), ("#478FC7", "#97C7E9", "#8B87CF")),
     "new_year_night": (("sparkle", "snow", "tree", "sparkle"), ("#F3C46D", "#B6A1F0", "#EA9FC1")),
 }

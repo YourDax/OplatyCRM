@@ -87,7 +87,7 @@ class QtMigrationTests(unittest.TestCase):
         self.addCleanup(window.shutdown)
         window.show()
         window.date.setDate(QDate(2026, 11, 30))
-        self.assertEqual(window.theme_picker.currentData(), "fir")
+        self.assertEqual(window.theme_picker.currentData(), "fir_dark")
         self.assertTrue(window.upload_banner.isVisible())
         with patch("qt_preview.QFileDialog.getOpenFileName", return_value=("", "")) as chooser:
             window.upload_banner.setFocus()
@@ -120,6 +120,24 @@ class QtMigrationTests(unittest.TestCase):
         self.addCleanup(reopened.close)
         self.addCleanup(reopened.shutdown)
         self.assertEqual(reopened.theme_picker.currentData(), "frost")
+
+    def test_restored_light_fir_keeps_its_saved_key(self):
+        window = self.window
+        path = window.own_appearance_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"design":"modern","scheme":"fir"}', encoding="utf-8")
+        reopened = Preview()
+        self.addCleanup(reopened.close)
+        self.addCleanup(reopened.shutdown)
+        self.assertEqual(reopened.theme_picker.currentText(), "Ёлка")
+        self.assertEqual(self.app.palette().color(QPalette.ColorRole.Window).name(), "#edf0e6")
+        reopened.select_theme(reopened.theme_picker.findData("fir_dark"))
+        self.assertEqual(reopened.theme_picker.currentText(), "Еловый праздник")
+        self.assertEqual(self.app.palette().color(QPalette.ColorRole.Window).name(), "#0c211b")
+        reopened_again = Preview()
+        self.addCleanup(reopened_again.close)
+        self.addCleanup(reopened_again.shutdown)
+        self.assertEqual(reopened_again.theme_picker.currentData(), "fir_dark")
 
     def submit_editor(self, widget_type, values):
         dialog = self.app.activeModalWidget()
