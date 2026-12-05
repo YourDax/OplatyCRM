@@ -21,7 +21,9 @@ try {
     }
 
     $versionFile = Join-Path $PSScriptRoot "VERSION"
+    $iconFile = Join-Path $PSScriptRoot "oplati.ico"
     $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati",
+                 "--icon", $iconFile, "--add-data", "${iconFile}:.",
                  "--collect-data", "playwright", "--add-data", "${versionFile}:.", "--workpath", ".build\work-crm",
                  "--specpath", ".build", "--distpath", $OutputDirectory, "qt_preview.py")
     & $Python -S -m PyInstaller @options

@@ -12,7 +12,7 @@ from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
 
 from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPalette, QStandardItem, QStandardItemModel
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPalette, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHeaderView, QHBoxLayout,
@@ -1558,6 +1558,7 @@ class Preview(QMainWindow, QtEditing):
 
 def main():
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("oplati.ico"))))
     release = Preview.release_build()
     launch = os.environ.pop(updater.LAUNCH_ENV, None) if release else None
     replacement = os.environ.pop(updater.REPLACE_ENV, None) if release else None
