@@ -9,7 +9,9 @@ from PySide6.QtWidgets import (
 )
 
 from crm_order import DEBT_HEADING, parse_pasted_people
-from reconciliation import EMPTY_DEBT, Deal, class_key, class_reconciliation, match_payment, normalize, roster_key
+from reconciliation import (
+    EMPTY_DEBT, RETAINED_ROWS, Deal, class_key, class_reconciliation, match_payment, normalize, roster_key,
+)
 
 
 class QtEditing:
@@ -174,12 +176,12 @@ class QtEditing:
         order = self.roster_edits.get((key, "order"))
         raw = self.roster_edits.get((key, "raw"))
         if order is not None:
-            issue = f"Строки для проверки: {order.unrecognized}" if order.unrecognized else ""
+            issue = f"{RETAINED_ROWS} — {order.unrecognized} (Список на заказ)" if order.unrecognized else ""
             deal = replace(deal, order_people=order.people, order_issue=issue)
             if deal.source != "Долг":
                 deal = replace(deal, source="Список на заказ", people=order.people, list_issue=issue)
         if raw is not None:
-            issue = f"Строки для проверки: {raw.unrecognized}" if raw.unrecognized else ""
+            issue = f"{RETAINED_ROWS} — {raw.unrecognized} (Долг)" if raw.unrecognized else ""
             deal = replace(deal, source="Долг", people=raw.people, list_issue=issue)
         return deal
 

@@ -251,6 +251,27 @@ class QtMigrationTests(unittest.TestCase):
         self.assertEqual(window.debt_title.text(), "Должники после сверки · 0")
         self.assertTrue(window.copy_debt.isEnabled())
 
+    def test_copy_manual_debt_after_processing_with_no_deal(self):
+        window = self.window
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=CrmSnapshot(())):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        self.assertIsNone(window.selected_crm_card())
+        self.assertFalse(window.copy_debt.isEnabled())
+
+        pasted = "1. Иванов Иван\n2. Сидорова Анна\n3. ?"
+        QTimer.singleShot(0, lambda: self.submit_editor(QPlainTextEdit, (pasted,)))
+        window.paste_debt.click()
+        school = window.groups.index(0, 0)
+        window.toggle_progress(window.groups.index(0, 2, school))
+
+        self.assertEqual(window.payments.index(0, 3).data(), "Обработано")
+        self.assertEqual(window.class_view.credited, ("Иванов Иван",))
+        self.assertTrue(window.copy_debt.isEnabled())
+        self.assertFalse(window.write_debt_button.isEnabled())
+        window.copy_debt.click()
+        self.assertEqual(self.app.clipboard().text(), "Долг:\n1. Сидорова Анна\n2. ?")
+
     def test_progress_cells_show_outlines_and_toggle_by_mouse_and_keyboard(self):
         window = self.window
         school = window.groups.index(0, 0)
