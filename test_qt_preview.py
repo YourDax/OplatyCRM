@@ -15,7 +15,7 @@ except ModuleNotFoundError as error:
     raise unittest.SkipTest("Qt tests require PySide6-Essentials") from error
 
 from appearance import Appearance, SCHEMES
-from crm_browser import Card, CrmSnapshot, DraftResult, Note
+from crm_browser import Card, CrmSnapshot, DebtUpdate, Note
 from qt_preview import Preview
 from payment_mode import PaymentMode, load_tariffs
 from excel_report import AMBER, create_workbook
@@ -418,10 +418,13 @@ class QtMigrationTests(unittest.TestCase):
             window.open_deal.click()
             self.wait_for(window.write_debt_button)
             open_card.assert_called_once_with("1")
-        with patch.object(window.browser, "prepare_debt", return_value=DraftResult(card, "Черновик подготовлен", True)) as draft:
+        remaining = "Долг:\n1. Сидорова Анна"
+        updated = Card(card.id, card.title, (Note("10", remaining, 2),))
+        with patch.object(window.browser, "update_debt", return_value=DebtUpdate(updated, "Примечание «Долг» обновлено.", True)) as save:
             window.write_debt_button.click()
             self.wait_for(window.crm_button)
-            draft.assert_called_once_with(card, "Долг:\n1. Сидорова Анна", mode=window.current_mode)
+            save.assert_called_once_with(card, remaining, mode=window.current_mode)
+            self.assertEqual((updated,), window.snapshot.cards)
         for design in ("modern", "classic"):
             for scheme in SCHEMES:
                 with self.subTest(design=design, scheme=scheme):

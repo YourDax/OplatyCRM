@@ -4,7 +4,7 @@ import re
 import subprocess
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -140,6 +140,13 @@ class DraftResult:
     card: Card
     message: str
     prepared: bool
+
+
+@dataclass(frozen=True)
+class DebtUpdate:
+    card: Card
+    message: str
+    saved: bool = False
 
 
 def card_id(value: str, origin: str = AMO_URL) -> str:
@@ -538,8 +545,16 @@ class BrowserCrm:
                 self.page_path(notes_path, 1, {}),
                 self.page_path(tasks_path, 1, task_filters),
             ))
+        notes = self.read_notes(id_, first_response=notes_page)
+        grade = deal_key(lead["name"])[1]
+        tasks = self.pages(tasks_path, "tasks", first_response=task_page, **task_filters)
+        lists, source_error = self.read_other_lists(id_, grade, tasks)
+        return Card(id_, lead["name"], notes, other_lists=lists, source_error=source_error)
+
+    def read_notes(self, id_, *, first_response=None):
+        notes_path = f"/api/v4/leads/{id_}/notes"
         notes = {}
-        for data in self.pages(notes_path, "notes", first_response=notes_page):
+        for data in self.pages(notes_path, "notes", first_response=first_response):
             if str(data.get("entity_id")) != id_:
                 raise CrmError("amoCRM вернула примечание другой карточки.")
             if data.get("note_type") == "common":
@@ -550,11 +565,7 @@ class BrowserCrm:
                 if note.id in notes and notes[note.id] != note:
                     raise CrmError("Лента карточки изменилась во время чтения. Обновите сверку.")
                 notes[note.id] = note
-        grade = deal_key(lead["name"])[1]
-        tasks = self.pages(tasks_path, "tasks", first_response=task_page, **task_filters)
-        lists, source_error = self.read_other_lists(id_, grade, tasks)
-        return Card(id_, lead["name"], tuple(sorted(notes.values(), key=lambda note: note.id)),
-                    other_lists=lists, source_error=source_error)
+        return tuple(sorted(notes.values(), key=lambda note: note.id))
 
     def read_other_lists(self, id_, grade, tasks):
         lists = set()
@@ -724,22 +735,24 @@ class BrowserCrm:
         self.matching_lead(id_, mode)
         return self.open_card(id_, wait_until="commit")
 
-    def prepare_debt(self, original, text, *, mode=PaymentMode.NEW_YEAR):
-        tab = self.open_card(original.id)
+    def prepare_debt(self, original, text, *, mode=PaymentMode.NEW_YEAR, tab=None):
+        if tab is None:
+            tab = self.open_card(original.id)
         self.ensure_no_draft()
         current = self.read_card(original.id, opened=True, mode=mode)
         if current != original:
             return DraftResult(current, "Карточка изменилась. Проверьте новый список перед заполнением.", False)
         if len(current.debts) > 1:
             raise CrmError("В карточке несколько примечаний «Долг». Выберите нужное в браузере.")
-        if current.debts:
-            editor = self.edit_note(tab, current.debts[0])
-        else:
-            editor = self.new_note_editor(tab)
+        self.fill_debt_editor(tab, current, text)
+        self.focus_tab(tab)
+        return DraftResult(current, "Черновик заполнен. Проверьте его и сохраните в браузере.", True)
+
+    def fill_debt_editor(self, tab, current, text):
+        editor = self.edit_note(tab, current.debts[0]) if current.debts else self.new_note_editor(tab)
         self.check_stop()
-        if card_id(tab.url, self.origin) != original.id:
+        if card_id(tab.url, self.origin) != current.id:
             raise CrmError("Открыта другая карточка. Черновик не заполнен.")
-        # Fill the editor only. Saving or adding the note is a user action.
         editor.fill(text)
         self.draft_pending = True
         actual = editor.evaluate("""(element) => {
@@ -748,8 +761,102 @@ class BrowserCrm:
         }""")
         if actual.replace("\r\n", "\n").strip() != text.strip():
             raise CrmError("Проверьте текст в открытом редакторе amoCRM перед сохранением.")
-        self.focus_tab(tab)
-        return DraftResult(current, "Черновик заполнен. Проверьте его и сохраните в браузере.", True)
+
+    def update_debt(self, original, text, *, mode=PaymentMode.NEW_YEAR):
+        tab = self.open_card(original.id)
+        self.ensure_no_draft()
+        current = self.read_card(original.id, opened=True, mode=mode)
+        if current.debts != original.debts or current.as_deal() != original.as_deal():
+            return DebtUpdate(current, "Данные сделки изменились. Проверьте список должников и нажмите кнопку снова.")
+        if len(current.debts) > 1:
+            raise CrmError("В сделке несколько примечаний «Долг». Выберите нужное в браузере.")
+        note = next(iter(current.debts), None)
+        if note and note.text.strip() == text.strip():
+            return DebtUpdate(current, "Примечание «Долг» уже содержит этот список.", saved=True)
+
+        status = self.send_debt_note(tab, current.id, note, text)
+        if status == 0:
+            raise CrmError("Открыта другая карточка. Вернитесь к выбранной сделке и повторите обновление.")
+        if status in (401, 403, 405):
+            # Some browser sessions allow writes only through the card interface.
+            draft = self.prepare_debt(current, text, mode=mode, tab=tab)
+            if not draft.prepared:
+                return DebtUpdate(draft.card, "Примечания изменились. Проверьте список должников и нажмите кнопку снова.")
+            self.save_debt_in_browser(tab, current, text)
+        elif status is not None and 400 <= status < 500:
+            raise CrmHttpError(status)
+        result = self.confirm_debt_update(tab, current, note, text)
+        if status not in (401, 403, 405) and card_id(tab.url, self.origin) == current.id:
+            try:
+                # The open card may still display the value loaded before the API write.
+                tab.reload(wait_until="commit")
+            except BrowserError:
+                pass
+        return result
+
+    def send_debt_note(self, tab, deal_id, note, text):
+        self.check_stop()
+        path = f"/api/v4/leads/{deal_id}/notes"
+        payload = {"note_type": "common", "params": {"text": text}}
+        if note:
+            if not re.fullmatch(r"[0-9]+", note.id):
+                raise CrmError("Некорректный ID примечания.")
+            path = f"{path}/{note.id}"
+        try:
+            return tab.evaluate("""async ({origin, dealPath, path, method, payload}) => {
+                if (location.origin !== origin || location.pathname.replace(/\\/$/, '') !== dealPath)
+                    return 0;
+                try {
+                    const response = await fetch(path, {
+                        method, body: JSON.stringify(payload), credentials: 'same-origin',
+                        headers: {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
+                        redirect: 'manual', signal: AbortSignal.timeout(12000),
+                    });
+                    return response.status || null;
+                } catch {
+                    return null;
+                }
+            }""", {"origin": self.origin, "dealPath": f"/leads/detail/{deal_id}", "path": path,
+                   "method": "PATCH" if note else "POST", "payload": payload if note else [payload]})
+        except BrowserError:
+            return None
+
+    def save_debt_in_browser(self, tab, current, text):
+        note = next(iter(current.debts), None)
+        container = (tab.locator(f'[data-oplati-edit-note="{note.id}"]') if note
+                     else tab.locator(NOTE_COMPOSER).filter(has=tab.locator("[data-oplati-draft]")).last)
+        action = re.compile(r"^Сохранить$" if note else r"^(?:Добавить(?: примечание)?|Сохранить)$", re.I)
+        save = container.get_by_role("button", name=action).or_(container.get_by_text(action, exact=True))
+        try:
+            if card_id(tab.url, self.origin) != current.id:
+                raise CrmError("Открыта другая карточка. Примечание не сохранено.")
+            editor = container.locator("[data-oplati-draft]:visible")
+            actual = editor.evaluate("(element) => element.value ?? element.innerText", timeout=3000)
+            if actual.replace("\r\n", "\n").strip() != text.strip():
+                raise CrmError("Текст изменился. Проверьте открытое примечание в amoCRM.")
+            save.locator("visible=true").click(timeout=3000)
+        except BrowserError as error:
+            raise CrmError("Не удалось нажать кнопку сохранения. Проверьте открытое примечание в amoCRM.") from error
+
+    def confirm_debt_update(self, tab, current, note, text):
+        original_ids = {item.id for item in current.notes}
+        try:
+            for attempt in range(3):
+                if attempt:
+                    tab.wait_for_timeout(500 * attempt)
+                notes = self.read_notes(current.id)
+                matches = [item for item in notes if item.text.strip() == text.strip()
+                           and (item.id == note.id if note else item.id not in original_ids)]
+                if len(matches) == 1:
+                    self.draft_pending = False
+                    return DebtUpdate(
+                        replace(current, notes=notes),
+                        "Примечание «Долг» обновлено." if note else "Примечание «Долг» создано.",
+                        saved=True,
+                    )
+        except (BrowserError, CrmError):
+            pass
+        raise CrmError("amoCRM не подтвердила сохранение. Проверьте примечание в сделке перед повторной попыткой.")
 
     @staticmethod
     def new_note_editor(tab):

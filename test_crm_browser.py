@@ -365,6 +365,95 @@ class BrowserCrmTest(unittest.TestCase):
                         self.assertEqual("Долг: нет", editor.input_value())
                         self.assertEqual("", page.get_by_label("Новое примечание").input_value())
 
+    def test_update_debt_saves_existing_note_or_creates_one_and_verifies_it(self):
+        crm = BrowserCrm(Path("unused"), origin="https://crm.test")
+        crm.pipeline_id = "7"
+        notes_path = "/api/v4/leads/1/notes"
+        order = "Список\n1. Иванов Иван"
+        first_debt = "Долг:\n1. Иванов Иван"
+
+        def note(id_, text):
+            return {"id": id_, "entity_id": 1, "note_type": "common", "params": {"text": text}}
+
+        with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
+            for existing, ui_only in ((False, False), (True, False), (False, True), (True, True)):
+                with self.subTest(existing=existing, ui_only=ui_only), browser.new_context() as context:
+                    notes = {10: note(10, order)}
+                    if existing:
+                        notes[20] = note(20, first_debt)
+                    writes = []
+
+                    def respond(route):
+                        request = route.request
+                        path = urlsplit(request.url).path
+                        if path == "/leads/detail/1":
+                            route.fulfill(content_type="text/html; charset=utf-8", body="""
+                                <main class="js-card-feed">
+                                  <div class="feed-compose">Примечание:<br><textarea></textarea>
+                                    <button onclick="saveNote(this, 0)">Добавить</button></div>
+                                  <article class="feed-note" data-note-id="20">
+                                    <span>Долг:<br>1. Иванов Иван</span>
+                                    <button onclick="editNote(this)">Редактировать</button>
+                                  </article>
+                                </main>
+                                <script>
+                                  function editNote(button) {
+                                    const textarea = document.createElement('textarea');
+                                    textarea.value = button.previousElementSibling.innerText;
+                                    button.replaceWith(textarea);
+                                    textarea.previousElementSibling.remove();
+                                    textarea.insertAdjacentHTML('afterend',
+                                      '<button onclick="saveNote(this, 20)">Сохранить</button>');
+                                  }
+                                  async function saveNote(button, id) {
+                                    const editor = button.previousElementSibling;
+                                    await fetch('/fixture/save/' + id, {method: 'POST', body: editor.value});
+                                    editor.remove();
+                                  }
+                                </script>
+                            """)
+                        elif path == "/api/v4/leads/1":
+                            route.fulfill(json=lead(1, "НГ 1б 1101"))
+                        elif path == "/api/v4/tasks":
+                            route.fulfill(json={"_embedded": {"tasks": []}})
+                        elif request.method == "GET" and path == notes_path:
+                            route.fulfill(json={"_embedded": {"notes": list(notes.values())}})
+                        elif path.startswith("/fixture/save/"):
+                            writes.append(("UI", path))
+                            id_ = int(path.rsplit("/", 1)[-1]) or 21
+                            notes[id_] = note(id_, request.post_data)
+                            route.fulfill(status=204)
+                        else:
+                            writes.append((request.method, path))
+                            if ui_only:
+                                route.fulfill(status=403)
+                                return
+                            payload = request.post_data_json
+                            id_ = 21 if request.method == "POST" else int(path.rsplit("/", 1)[-1])
+                            model = payload[0] if request.method == "POST" else payload
+                            notes[id_] = {**model, "id": id_, "entity_id": 1}
+                            route.fulfill(status=200, json={"_embedded": {"notes": [{"id": id_}]}})
+
+                    context.route("https://crm.test/**", respond)
+                    crm.page = context.new_page()
+                    original = crm.read_card("1")
+                    result = crm.update_debt(original, "Долг: нет")
+                    id_ = 20 if existing else 21
+                    expected = [("PATCH", f"{notes_path}/20")] if existing else [("POST", notes_path)]
+                    if ui_only:
+                        expected.append(("UI", f"/fixture/save/{20 if existing else 0}"))
+                    self.assertTrue(result.saved)
+                    self.assertEqual(expected, writes)
+                    self.assertEqual({10: note(10, order), id_: note(id_, "Долг: нет")}, notes)
+                    self.assertEqual([(str(id_), "Долг: нет")], [(item.id, item.text) for item in result.card.debts])
+                    self.assertTrue(crm.update_debt(result.card, "Долг: нет").saved)
+                    self.assertEqual(expected, writes)
+                    if not existing:
+                        stale = crm.update_debt(original, first_debt)
+                        self.assertFalse(stale.saved)
+                        self.assertEqual(result.card, stale.card)
+                        self.assertEqual(expected, writes)
+
     def test_open_card_reuses_browser_tab_and_preserves_pending_draft(self):
         crm = BrowserCrm(Path("unused"), origin="https://crm.test")
         with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:

@@ -1703,17 +1703,18 @@ class PaymentsApp:
         text = self.class_view.clipboard_text
         report = self.report
 
-        def prepared(result):
+        def saved(result):
             if self.report is not report:
                 self.search_crm()
                 return
-            if not result.prepared:
+            if result.card != original:
                 self.accept_snapshot(self.crm_snapshot.with_card(result.card), report, keep_confirmed=True)
+            if not result.saved:
                 messagebox.showwarning("Проверьте список должников", result.message, parent=self.root)
             self.crm_label.set(result.message)
 
-        self.crm_job("Открываем редактор примечания в amoCRM…",
-                     lambda: self.browser_crm.prepare_debt(original, text, mode=report.mode), prepared)
+        self.crm_job("Сохраняем долг в amoCRM…",
+                     lambda: self.browser_crm.update_debt(original, text, mode=report.mode), saved)
 
     def payment_key(self):
         school, group = self.current_class

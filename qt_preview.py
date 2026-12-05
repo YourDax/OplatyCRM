@@ -159,7 +159,7 @@ class Preview(QMainWindow, QtEditing):
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
         self.crm_refresh = None
         self.crm_refresh_scope = None
-        self.crm_draft = False
+        self.crm_writing_debt = False
         self.deal_request_lock = Lock()
         self.pending_deal = None
         self.deal_open_generation = 0
@@ -322,7 +322,7 @@ class Preview(QMainWindow, QtEditing):
         class_heading.addWidget(self.class_info)
         class_header.addLayout(class_heading, 1)
         self.open_deal = self.button("Открыть в amoCRM", self.open_selected_deal, primary=True)
-        self.write_debt_button = self.button("Обновить долг в amoCRM", self.prepare_debt)
+        self.write_debt_button = self.button("Обновить долг в amoCRM", self.update_debt)
         self.class_actions = ActionRow(self.open_deal, self.write_debt_button)
         class_header.addWidget(self.class_actions)
         workspace_layout.addLayout(class_header)
@@ -816,7 +816,7 @@ class Preview(QMainWindow, QtEditing):
         return replace(self.report, schools=tuple(schools))
 
     def connect_crm(self, *, manual=True):
-        if self.crm_refresh is not None or self.crm_draft:
+        if self.crm_refresh is not None or self.crm_writing_debt:
             return
         excluded = frozenset(self.marked)
         report = self.report_for_crm(excluded) if self.source is not None else None
@@ -946,7 +946,7 @@ class Preview(QMainWindow, QtEditing):
         active = self.current_class is not None
         self.class_actions.setVisible(active)
         refreshing = self.crm_refresh is not None
-        self.crm_button.setEnabled(not refreshing and not self.crm_draft)
+        self.crm_button.setEnabled(not refreshing and not self.crm_writing_debt)
         self.cancel_crm_button.setVisible(refreshing)
         self.cancel_crm_button.setEnabled(refreshing and not self.crm_refresh.is_set())
         selected = self.selected_payment() is not None
@@ -964,20 +964,20 @@ class Preview(QMainWindow, QtEditing):
         card = self.selected_crm_card()
         is_opening = card is not None and self.opening_deal == card.id
         self.open_deal.setText("Открываем сделку…" if is_opening else "Открыть в amoCRM")
-        self.open_deal.setEnabled(card is not None and not self.crm_draft and not is_opening)
+        self.open_deal.setEnabled(card is not None and not self.crm_writing_debt and not is_opening)
         self.open_deal.setToolTip(
-            "Подготавливается черновик в amoCRM." if self.crm_draft else
+            "Сохраняется примечание в amoCRM." if self.crm_writing_debt else
             "Для класса нужна однозначно найденная сделка." if card is None else ""
         )
-        self.write_debt_button.setEnabled(not refreshing and not self.crm_draft and self.opening_deal is None
+        self.write_debt_button.setEnabled(not refreshing and not self.crm_writing_debt and self.opening_deal is None
                                           and card is not None and not card.read_error and len(card.debts) <= 1
                                           and can_copy)
         self.write_debt_button.setToolTip(
             "Дождитесь обновления amoCRM." if refreshing else
-            "Для черновика нужна проверенная сделка и список должников." if not card or not can_copy else
+            "Для сохранения нужна проверенная сделка и список должников." if not card or not can_copy else
             "Проверьте примечания «Долг» в открытой сделке." if card.read_error or len(card.debts) > 1 else ""
         )
-        self.compare_button.setEnabled(self.comparison is not None and not refreshing and not self.crm_draft)
+        self.compare_button.setEnabled(self.comparison is not None and not refreshing and not self.crm_writing_debt)
         self.warnings_button.setEnabled(bool(self.warning_lines()))
 
     def selected_crm_card(self):
@@ -1011,7 +1011,7 @@ class Preview(QMainWindow, QtEditing):
             message = "Карточка открыта в браузере."
         self.crm_action_finished.emit(("open", generation, message))
 
-    def prepare_debt(self):
+    def update_debt(self):
         card = self.selected_crm_card()
         if card is None or not self.write_debt_button.isEnabled():
             return
@@ -1019,11 +1019,11 @@ class Preview(QMainWindow, QtEditing):
         mode = self.current_mode
         snapshot = self.snapshot
         text = self.class_view.clipboard_text
-        self.crm_draft = True
-        self.set_crm_status("Открываем редактор примечания в amoCRM…")
+        self.crm_writing_debt = True
+        self.set_crm_status("Сохраняем долг в amoCRM…")
         self.update_actions()
-        future = self.crm_pool.submit(lambda: self.browser.prepare_debt(card, text, mode=mode))
-        future.add_done_callback(lambda completed: self.crm_action_finished.emit(("draft", (scope, snapshot), completed)))
+        future = self.crm_pool.submit(lambda: self.browser.update_debt(card, text, mode=mode))
+        future.add_done_callback(lambda completed: self.crm_action_finished.emit(("debt", (scope, snapshot), completed)))
 
     def finish_crm_action(self, result):
         kind, context, value = result
@@ -1033,18 +1033,18 @@ class Preview(QMainWindow, QtEditing):
                 self.statusBar().showMessage(value, 8000)
                 self.update_actions()
             return
-        self.crm_draft = False
+        self.crm_writing_debt = False
         scope, snapshot = context
         try:
-            draft = value.result()
+            update = value.result()
         except Exception as error:
             self.set_crm_status(self.crm_error(error))
         else:
-            if not draft.prepared and scope == self.crm_scope() and snapshot is self.snapshot:
-                self.snapshot = snapshot.with_card(draft.card)
+            if scope == self.crm_scope() and snapshot is self.snapshot and update.card not in snapshot.cards:
+                self.snapshot = snapshot.with_card(update.card)
                 self.recompute_crm()
                 self.select_group(self.schools.currentIndex(), QModelIndex())
-            self.set_crm_status(draft.message)
+            self.set_crm_status(update.message)
         self.update_actions()
 
     def warning_lines(self):
@@ -1435,7 +1435,7 @@ class Preview(QMainWindow, QtEditing):
                 self.deal_open_generation += 1
                 self.opening_deal = None
                 self.statusBar().clearMessage()
-        if self.snapshot is None and self.crm_refresh is None and not self.crm_draft:
+        if self.snapshot is None and self.crm_refresh is None and not self.crm_writing_debt:
             self.set_crm_status("Подключите или обновите amoCRM для сверки с должниками.")
         self.file_label.setText(self.source_path.name if self.source_path else
                                 "Демонстрационные данные" if self.demo_enabled else "Файл Excel не выбран")
