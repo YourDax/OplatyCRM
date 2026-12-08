@@ -46,6 +46,30 @@ class PaymentTests(unittest.TestCase):
         book.close()
         return path
 
+    def test_payment_period_includes_both_dates_and_exports_the_period(self):
+        data = read_payments(self.source([
+            payment_row("before", sent="2026-11-30 23:59:59"),
+            payment_row("start", sent="2026-12-01 00:00:00"),
+            payment_row("middle", sent="2026-12-02 12:00:00"),
+            payment_row("end", sent="2026-12-03 23:59:59"),
+            payment_row("after", sent="2026-12-04 00:00:00"),
+            payment_row(None, sent="2026-12-02"),
+            payment_row(None, sent="2026-12-04"),
+        ]))
+        start, end = date(2026, 12, 1), date(2026, 12, 3)
+        report = data.report(start, end_day=end)
+        self.assertEqual((report.count, report.total), (3, 4200))
+        self.assertEqual({payment.order_id for payment in report.schools[0].classes[0].payments},
+                         {"start", "middle", "end"})
+        self.assertEqual(len(report.review), 1)
+        self.assertEqual(data.report(start).count, 1)
+        with self.assertRaises(ValueError):
+            data.report(end, end_day=start)
+        book = create_workbook(report)
+        self.addCleanup(book.close)
+        self.assertEqual(book.active["A2"].value, "01.12.2026 — 03.12.2026")
+        self.assertEqual(book.active["A7"].value, "Итого за период")
+
     def test_new_year_tariffs_accept_every_multiple_of_a_half(self):
         for tariff in (1300, 1400, 1500, 1600):
             for value in (tariff * units // 2 for units in (1, 2, 3, 4, 5, 6, 8, 54)):

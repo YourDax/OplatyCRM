@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -29,7 +29,7 @@ from payment_mode import (
     PaymentMode, load_payment_mode, load_tariffs, save_payment_mode, save_tariffs, validate_tariffs,
 )
 import updater
-from payments import ClassPayments, DailyReport, Payment, SchoolPayments, key as payment_key, read_payments
+from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import FESTIVE_COLORS, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner
 from qt_editing import QtEditing
 from reconciliation import (
@@ -277,12 +277,13 @@ class Preview(QMainWindow, QtEditing):
         self.file_label = QLabel()
         self.file_label.setObjectName("muted")
         self.file_label.setMinimumWidth(0)
-        self.date_label = QLabel("Дата оплат")
-        self.date = QDateEdit(QDate.currentDate().addDays(-1))
-        self.date.setDisplayFormat("dd.MM.yyyy")
-        self.date.setCalendarPopup(True)
-        self.date.dateChanged.connect(self.refresh)
-        self.yesterday = self.button("Вчера", lambda: self.date.setDate(QDate.currentDate().addDays(-1)))
+        yesterday = date.today() - timedelta(days=1)
+        self.period = PaymentPeriod(yesterday, yesterday)
+        self.period_label = QLabel("Период оплат", self.toolbar)
+        self.period_button = self.button(self.period.label(), self.choose_period)
+        self.period_button.setToolTip("Выбрать период оплат")
+        self.period_button.setAccessibleName(f"Период оплат: {self.period.label()}")
+        self.yesterday = self.button("Вчера", self.select_yesterday)
         self.export = self.button("Сохранить Excel…", self.export_file)
         self.open_report_button = self.button("Открыть отчёт", self.open_saved_report)
         self.crm_button = self.button("Подключить amoCRM…", lambda: self.connect_crm())
@@ -632,24 +633,26 @@ class Preview(QMainWindow, QtEditing):
         toolbar_vertical = 5 if compact else 8
         self.toolbar_grid.setContentsMargins(12, toolbar_vertical, 12, toolbar_vertical)
         self.open_file.setText("Загрузить Excel…" if modern else "Загрузить оплаты…")
+        self.period_label.setVisible(not compact)
         while self.toolbar_grid.count():
             self.toolbar_grid.takeAt(0)
         for column in range(10):
             self.toolbar_grid.setColumnStretch(column, int(column == 1))
         if compact:
-            controls = (self.open_file, self.file_label, self.date_label, self.date, self.yesterday,
+            controls = (self.open_file, self.file_label, self.period_button, self.yesterday,
                         self.history, self.demo, self.export, self.open_report_button)
             for column, widget in enumerate(controls):
                 self.toolbar_grid.addWidget(widget, 0, column)
             self.toolbar_grid.addWidget(self.crm_controls, 1, 0)
-            self.toolbar_grid.addWidget(self.crm_label, 1, 1, 1, 4)
-            self.toolbar_grid.addWidget(self.alias_button, 1, 5, 1, 2)
-            self.toolbar_grid.addWidget(self.compare_button, 1, 7, 1, 2)
+            self.toolbar_grid.addWidget(self.crm_label, 1, 1, 1, 3)
+            self.toolbar_grid.addWidget(self.alias_button, 1, 4, 1, 2)
+            self.toolbar_grid.addWidget(self.compare_button, 1, 6, 1, 2)
         else:
             for column, widget in ((0, self.open_file), (1, self.file_label), (4, self.export),
                                    (5, self.open_report_button)):
                 self.toolbar_grid.addWidget(widget, 0, column, 2, 1)
-            for column, top, bottom in ((2, self.date_label, self.date), (3, self.history, self.yesterday)):
+            for column, top, bottom in ((2, self.period_label, self.period_button),
+                                        (3, self.history, self.yesterday)):
                 self.toolbar_grid.addWidget(top, 0, column)
                 self.toolbar_grid.addWidget(bottom, 1, column)
             self.toolbar_grid.addWidget(self.crm_controls, 2, 0)
@@ -817,28 +820,82 @@ class Preview(QMainWindow, QtEditing):
         reset.clicked.connect(use_defaults)
         dialog.exec()
 
-    def source_report(self, day, mode, settings):
+    def select_yesterday(self):
+        yesterday = date.today() - timedelta(days=1)
+        self.set_period(yesterday, yesterday)
+
+    def set_period(self, start, end, *, refresh=True):
+        period = PaymentPeriod(start, end)
+        if self.period != period:
+            self.period = period
+            self.period_button.setText(period.label())
+            self.period_button.setMinimumWidth(self.period_button.sizeHint().width())
+            self.period_button.setAccessibleName(f"Период оплат: {period.label()}")
+            if refresh:
+                self.refresh()
+
+    def choose_period(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Период оплат")
+        layout = QFormLayout(dialog)
+        start = QDateEdit(QDate(self.period.start))
+        end = QDateEdit(QDate(self.period.end))
+        for field in (start, end):
+            field.setDisplayFormat("dd.MM.yyyy")
+            field.setCalendarPopup(True)
+        layout.addRow("С", start)
+        layout.addRow("По", end)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        apply = buttons.addButton("Показать оплаты", QDialogButtonBox.ButtonRole.AcceptRole)
+        apply.setDefault(True)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        hint = QLabel("Дата окончания должна быть не раньше даты начала.")
+
+        def validate():
+            valid = start.date() <= end.date()
+            apply.setEnabled(valid)
+            hint.setVisible(not valid)
+
+        def last_two_days():
+            today = QDate.currentDate()
+            start.setDate(today.addDays(-2))
+            end.setDate(today.addDays(-1))
+
+        start.dateChanged.connect(validate)
+        end.dateChanged.connect(validate)
+        layout.addRow(self.button("Предыдущие 2 дня", last_two_days))
+        layout.addRow(hint)
+        layout.addRow(buttons)
+        validate()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.set_period(start.date().toPython(), end.date().toPython())
+
+    def source_report(self, period, mode, settings):
         other_mode = PaymentMode.VIGNETTES if mode is PaymentMode.NEW_YEAR else PaymentMode.NEW_YEAR
-        return self.source.report(day, mode, tariffs=settings[mode], other_tariffs=settings[other_mode])
+        return self.source.report(period.start, mode, tariffs=settings[mode], other_tariffs=settings[other_mode],
+                                  end_day=period.end)
 
     def rebase_payment_edits(self, updated):
         if self.source is None:
             return
         reports = {}
 
-        def base_groups(mode, day, settings):
-            key = mode, day, tuple(settings[item] for item in PaymentMode)
+        def base_groups(mode, period, settings):
+            key = mode, period, tuple(settings[item] for item in PaymentMode)
             if key not in reports:
-                report = self.source_report(day, mode, settings)
+                report = self.source_report(period, mode, settings)
                 reports[key] = {(school.name, group.label): group.payments
                                 for school in report.schools for group in school.classes}
             return reports[key]
 
         for key, edited in tuple(self.payment_edits.items()):
-            mode, day, school, label = key
+            mode, period, school, label = key
             group_key = school, label
-            old = base_groups(mode, day, self.tariff_settings).get(group_key, ())
-            new = base_groups(mode, day, updated).get(group_key, ())
+            old = base_groups(mode, period, self.tariff_settings).get(group_key, ())
+            new = base_groups(mode, period, updated).get(group_key, ())
             old_rows = {row.order_id: row for row in old}
             edited_rows = {row.order_id: row for row in edited}
             rebased = tuple(edited_rows.get(row.order_id, row) for row in new
@@ -873,7 +930,7 @@ class Preview(QMainWindow, QtEditing):
 
     def crm_scope(self):
         tariffs = tuple(self.tariff_settings[mode] for mode in PaymentMode)
-        return id(self.source), self.current_mode, self.date.date().toPython(), tariffs
+        return id(self.source), self.current_mode, self.period, tariffs
 
     def set_crm_status(self, text):
         self.crm_label.setText(text)
@@ -1002,8 +1059,8 @@ class Preview(QMainWindow, QtEditing):
             for key, ids in by_class.items():
                 if len(ids) != 1:
                     continue
-                source = (self.current_mode, self.report.day, "class", key)
-                target = (self.current_mode, self.report.day, "deal", next(iter(ids)))
+                source = (self.current_mode, self.period, "class", key)
+                target = (self.current_mode, self.period, "deal", next(iter(ids)))
                 for section in ("order", "raw", "result"):
                     if (source, section) in self.roster_edits:
                         self.roster_edits.setdefault((target, section), self.roster_edits.pop((source, section)))
@@ -1342,7 +1399,7 @@ class Preview(QMainWindow, QtEditing):
 
     def show_history(self):
         try:
-            reports = self.progress().recent_reports()
+            reports = self.progress().recent_reports(include_periods=True)
         except (OSError, sqlite3.Error) as error:
             QMessageBox.warning(self, "История", str(error))
             return
@@ -1355,14 +1412,15 @@ class Preview(QMainWindow, QtEditing):
         layout = QVBoxLayout(dialog)
         view = QTreeView()
         model = QStandardItemModel(view)
-        model.setHorizontalHeaderLabels(("Дата оплат", "Файл выгрузки", "Открыт"))
-        for path, day, opened in reports:
+        model.setHorizontalHeaderLabels(("Период оплат", "Файл выгрузки", "Открыт"))
+        for path, period, opened in reports:
             model.appendRow([self.make_item(value) for value in (
-                f"{date.fromisoformat(day):%d.%m.%Y}", path,
+                PaymentPeriod.fromisoformat(period).label(), path,
                 f"{datetime.fromisoformat(opened):%d.%m.%Y %H:%M}",
             )])
         view.setModel(model)
         view.setRootIsDecorated(False)
+        view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         view.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         view.setCurrentIndex(model.index(0, 0))
         layout.addWidget(view)
@@ -1370,15 +1428,13 @@ class Preview(QMainWindow, QtEditing):
         def reopen():
             index = view.currentIndex()
             if index.isValid():
-                source, day, _ = reports[index.row()]
+                source, value, _ = reports[index.row()]
                 path = Path(source)
                 if not path.is_file():
                     QMessageBox.warning(dialog, "История", f"Файл выгрузки недоступен.\n{path}")
                     return
                 dialog.accept()
-                day = date.fromisoformat(day)
-                self.date.setDate(QDate(day.year, day.month, day.day))
-                self.load_file(path)
+                self.load_file(path, period=PaymentPeriod.fromisoformat(value))
 
         view.activated.connect(lambda _index: reopen())
         layout.addWidget(self.button("Открыть отчёт", reopen), alignment=Qt.AlignmentFlag.AlignRight)
@@ -1405,7 +1461,7 @@ class Preview(QMainWindow, QtEditing):
         keys = {self.progress_key(school, group) for group in groups}
         mark = not keys.issubset(self.marked)
         try:
-            self.progress().set_marked(self.report.day, keys, mark)
+            self.progress().set_marked(self.period, keys, mark)
         except (OSError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Отметки школ и классов", str(error))
             return
@@ -1480,21 +1536,20 @@ class Preview(QMainWindow, QtEditing):
         else:
             event.ignore()
 
-    def load_file(self, path):
+    def load_file(self, path, *, period=None):
         if not self.open_file.isEnabled():
             return
-        self.open_file.setEnabled(False)
-        self.upload_banner.setEnabled(False)
-        self.history.setEnabled(False)
+        controls = (self.open_file, self.upload_banner, self.history, self.period_button, self.yesterday)
+        for control in controls:
+            control.setEnabled(False)
         self.statusBar().showMessage("Читаю Excel…")
         future = self.executor.submit(read_payments, path)
-        future.add_done_callback(lambda completed: self.imported.emit((path, completed)))
+        future.add_done_callback(lambda completed: self.imported.emit((path, period, completed)))
 
     def finish_import(self, result):
-        path, future = result
-        self.open_file.setEnabled(True)
-        self.upload_banner.setEnabled(True)
-        self.history.setEnabled(True)
+        path, period, future = result
+        for control in (self.open_file, self.upload_banner, self.history, self.period_button, self.yesterday):
+            control.setEnabled(True)
         self.statusBar().clearMessage()
         try:
             self.source = future.result()
@@ -1502,6 +1557,8 @@ class Preview(QMainWindow, QtEditing):
             QMessageBox.warning(self, "Ошибка импорта", str(error))
             return
         self.source_path = path
+        if period is not None:
+            self.set_period(period.start, period.end, refresh=False)
         self.payment_edits.clear()
         self.roster_edits.clear()
         self.confirmed.clear()
@@ -1518,22 +1575,24 @@ class Preview(QMainWindow, QtEditing):
         selected = self.schools.currentIndex()
         selection = (selected.parent().row(), selected.row()) if preserve_crm and selected.isValid() else None
         self.current_class = None
-        day = self.date.date().toPython()
+        period = self.period
         mode = self.current_mode
         for item, button in self.mode_buttons.items():
             button.setChecked(item is mode)
         self.setWindowTitle(f"Оплаты по школам — {mode.label} — {updater.VERSION}")
         if self.source is not None:
-            report = self.source_report(day, mode, self.tariff_settings)
+            report = self.source_report(period, mode, self.tariff_settings)
         else:
             tariffs = self.tariff_settings[mode]
-            report = demo_report(day, mode, tariffs) if self.demo_enabled else DailyReport(day, (), (), mode, tariffs)
+            report = (demo_report(period.start, mode, tariffs) if self.demo_enabled
+                      else DailyReport(period.start, (), (), mode, tariffs))
+            report = replace(report, end_day=period.end)
         self.payments.tariffs = report.tariffs
         self.base_report = report
         self.report = report = replace(report, schools=tuple(
             replace(school, classes=tuple(
                 replace(group, payments=self.payment_edits.get(
-                    (mode, day, school.name, group.label), group.payments
+                    (mode, period, school.name, group.label), group.payments
                 )) for group in school.classes
             )) for school in report.schools
         ))
@@ -1569,8 +1628,8 @@ class Preview(QMainWindow, QtEditing):
         if self.source_path is not None:
             try:
                 progress = self.progress()
-                progress.remember_report(self.source_path, day)
-                self.marked = progress.marked(day)
+                progress.remember_report(self.source_path, period)
+                self.marked = progress.marked(period)
             except (OSError, sqlite3.Error):
                 self.statusBar().showMessage("История и отметки недоступны.")
         for widget, value in zip(self.metric_values, (

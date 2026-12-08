@@ -133,7 +133,10 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
     workbook = Workbook()
     summary = workbook.active
     summary.title = "Сводка"
-    day = report.day.strftime("%d.%m.%Y")
+    period = report.period
+    day = period.label()
+    multi_day = period.start != period.end
+    empty_message = "За этот период подходящих оплат нет" if multi_day else "За эту дату подходящих оплат нет"
     configure(summary, (58, 18, 19, 23), "A6", NAVY)
     band(summary, 1, f"Оплаты по школам · {report.mode.label}", 4, size=18, height=39)
     band(summary, 2, day, 4, fill=STRIPE, color=MUTED, size=12)
@@ -156,13 +159,13 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
         row += 1
 
     if report.schools:
-        write_cell(summary, row, 1, "Итого за день", fill=PALE, bold=True)
+        write_cell(summary, row, 1, "Итого за период" if multi_day else "Итого за день", fill=PALE, bold=True)
         for column, letter in enumerate("BCD", 2):
             formula(summary, row, column, f"=SUM({letter}6:{letter}{row - 1})",
                     money=letter == "D", fill=PALE)
         summary.row_dimensions[row].height = 24
     else:
-        band(summary, row, "За эту дату подходящих оплат нет", 4, fill=STRIPE, color=INK)
+        band(summary, row, empty_message, 4, fill=STRIPE, color=INK)
 
     if report.review:
         check = workbook.create_sheet("Проверить")
@@ -178,13 +181,15 @@ def create_workbook(report: DailyReport, comparison: Reconciliation | None = Non
         link(write_cell(summary, row + 2, 1, f"Строк для проверки: {len(report.review)}", fill=AMBER),
              "'Проверить'!A1", "Открыть строки для проверки")
     if comparison is not None:
-        write_reconciliation(workbook, comparison, day, report.mode, tariffs=report.tariffs)
+        write_reconciliation(workbook, comparison, day, report.mode, tariffs=report.tariffs,
+                             empty_message=empty_message)
         link(write_cell(summary, row + 4, 1, "Открыть сверку с должниками", fill=PALE, bold=True),
              "'Сверка с должниками'!A1", "Открыть сверку с должниками")
     return workbook
 
 
-def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str, mode: PaymentMode, *, tariffs=None) -> None:
+def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: str, mode: PaymentMode, *,
+                         tariffs=None, empty_message="За эту дату подходящих оплат нет") -> None:
     tariffs = mode.tariffs if tariffs is None else tariffs
     sheet = workbook.create_sheet("Сверка с должниками")
     widths = (38, 17, 29, 17, 13, 16, 20, 29, 33, 48)
@@ -218,7 +223,7 @@ def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: st
     if comparison.rows:
         sheet.auto_filter.ref = f"A5:J{5 + len(comparison.rows)}"
     else:
-        band(sheet, 6, "За эту дату подходящих оплат нет", 10, fill=STRIPE, color=INK)
+        band(sheet, 6, empty_message, 10, fill=STRIPE, color=INK)
 
     if comparison.issues:
         check = workbook.create_sheet("Проверить сделки")

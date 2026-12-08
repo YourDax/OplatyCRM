@@ -1,5 +1,6 @@
 import os
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -8,7 +9,7 @@ try:
     from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTimer, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QPalette
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton
+    from PySide6.QtWidgets import QApplication, QDateEdit, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton, QTreeView
 except ModuleNotFoundError as error:
     if error.name != "PySide6":
         raise
@@ -43,7 +44,7 @@ class QtMigrationTests(unittest.TestCase):
         self.addCleanup(self.window.close)
         self.addCleanup(self.window.shutdown)
         self.window.show()
-        self.window.date.setDate(QDate(2026, 11, 30))
+        self.window.set_period(test_payments.DAY, test_payments.DAY)
         self.window.load_file(self.path)
         self.wait_for(self.window.open_file)
         self.pick_class()
@@ -66,6 +67,67 @@ class QtMigrationTests(unittest.TestCase):
         school = self.window.groups.index(0, 0)
         self.window.schools.setCurrentIndex(self.window.groups.index(0, 0, school))
 
+    def test_period_dialog_filters_payments_and_history_restores_both_dates(self):
+        window = self.window
+        path = self.fixture.source([
+            payment_row("start", sent="2026-12-01"),
+            payment_row("end", sent="2026-12-03"),
+            payment_row("after", sent="2026-12-04"),
+        ])
+        window.load_file(path)
+        self.wait_for(window.open_file)
+        dialog_state = {}
+
+        def pick_period():
+            dialog = self.app.activeModalWidget()
+            start, end = dialog.findChildren(QDateEdit)
+            apply = next(button for button in dialog.findChild(QDialogButtonBox).buttons()
+                         if button.text() == "Показать оплаты")
+            start.setDate(QDate(2026, 12, 1))
+            dialog_state["invalid_enabled"] = apply.isEnabled()
+            preset = next(button for button in dialog.findChildren(QPushButton)
+                          if button.text() == "Предыдущие 2 дня")
+            preset.click()
+            dialog_state["preset"] = start.date(), end.date()
+            start.setDate(QDate(2026, 12, 1))
+            end.setDate(QDate(2026, 12, 3))
+            if apply.isEnabled():
+                apply.click()
+            else:
+                dialog.reject()
+
+        QTimer.singleShot(0, pick_period)
+        window.period_button.click()
+        self.assertFalse(dialog_state["invalid_enabled"])
+        self.assertEqual(dialog_state["preset"], (QDate.currentDate().addDays(-2), QDate.currentDate().addDays(-1)))
+        self.assertEqual(window.report.count, 2)
+        self.assertEqual(window.period_button.text(), "01.12.2026 — 03.12.2026")
+        key = window.progress_key(window.report.schools[0], window.report.schools[0].classes[0])
+        window.progress().set_marked(window.period, [key], True)
+
+        window.yesterday.click()
+        yesterday = date.today() - timedelta(days=1)
+        self.assertEqual((window.period.start, window.period.end), (yesterday, yesterday))
+        self.assertNotIn(key, window.marked)
+
+        def reopen_period():
+            dialog = self.app.activeModalWidget()
+            view = dialog.findChild(QTreeView)
+            model = view.model()
+            dates = [model.index(row, 0).data() for row in range(model.rowCount())]
+            if "01.12.2026 — 03.12.2026" in dates:
+                row = dates.index("01.12.2026 — 03.12.2026")
+                view.setCurrentIndex(model.index(row, 0))
+                dialog.findChild(QPushButton).click()
+            else:
+                dialog.reject()
+
+        QTimer.singleShot(0, reopen_period)
+        window.history.click()
+        self.wait_for(window.open_file)
+        self.assertEqual(window.report.count, 2)
+        self.assertIn(key, window.marked)
+
     def test_version_is_visible_in_both_modes_and_themes(self):
         window = self.window
         window.show()
@@ -86,7 +148,7 @@ class QtMigrationTests(unittest.TestCase):
         self.addCleanup(window.close)
         self.addCleanup(window.shutdown)
         window.show()
-        window.date.setDate(QDate(2026, 11, 30))
+        window.set_period(test_payments.DAY, test_payments.DAY)
         self.assertEqual(window.theme_picker.currentData(), "fir_dark")
         self.assertTrue(window.upload_banner.isVisible())
         with patch("qt_preview.QFileDialog.getOpenFileName", return_value=("", "")) as chooser:

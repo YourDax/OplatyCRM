@@ -25,7 +25,7 @@ class QtEditing:
 
     def payment_key(self):
         school, group = self.current_class
-        return self.current_mode, self.report.day, school.name, group.label
+        return self.current_mode, self.period, school.name, group.label
 
     def selected_payment(self):
         index = self.payment_table.currentIndex()
@@ -100,9 +100,9 @@ class QtEditing:
 
     def list_key(self, deal=None):
         if deal and deal.deal_id:
-            return self.current_mode, self.report.day, "deal", deal.deal_id
+            return self.current_mode, self.period, "deal", deal.deal_id
         school, group = self.current_class
-        return self.current_mode, self.report.day, "class", roster_key(school.name, group.label)
+        return self.current_mode, self.period, "class", roster_key(school.name, group.label)
 
     def edit_roster(self, section):
         if self.current_class is None:

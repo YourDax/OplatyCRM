@@ -157,6 +157,31 @@ class SchoolPayments:
 
 
 @dataclass(frozen=True)
+class PaymentPeriod:
+    start: date
+    end: date
+
+    def __post_init__(self):
+        if self.end < self.start:
+            raise ValueError("Дата окончания должна быть не раньше даты начала.")
+
+    def __contains__(self, day: date) -> bool:
+        return self.start <= day <= self.end
+
+    def isoformat(self) -> str:
+        return self.start.isoformat() if self.start == self.end else f"{self.start}/{self.end}"
+
+    @classmethod
+    def fromisoformat(cls, value: str) -> PaymentPeriod:
+        start, _, end = value.partition("/")
+        return cls(date.fromisoformat(start), date.fromisoformat(end or start))
+
+    def label(self) -> str:
+        start = self.start.strftime("%d.%m.%Y")
+        return start if self.start == self.end else f"{start} — {self.end:%d.%m.%Y}"
+
+
+@dataclass(frozen=True)
 class DailyReport:
     day: date
     schools: tuple[SchoolPayments, ...]
@@ -164,6 +189,11 @@ class DailyReport:
     mode: PaymentMode = PaymentMode.NEW_YEAR
 
     configured_tariffs: tuple[int, ...] | None = None
+    end_day: date | None = None
+
+    @property
+    def period(self) -> PaymentPeriod:
+        return PaymentPeriod(self.day, self.end_day or self.day)
 
     @property
     def tariffs(self):
@@ -184,13 +214,15 @@ class PaymentFile:
     dated_review: tuple[tuple[date | None, Review], ...]
 
     def report(self, day: date, mode: PaymentMode = PaymentMode.NEW_YEAR, *,
-               tariffs=None, other_tariffs=None) -> DailyReport:
+               tariffs=None, other_tariffs=None, end_day: date | None = None) -> DailyReport:
+        period = PaymentPeriod(day, end_day or day)
         groups = defaultdict(lambda: defaultdict(list))
         review = [issue for row_day, issue in self.dated_review
-                  if row_day in (None, day) and (issue.amount is None or eligible(issue.amount, mode, tariffs=tariffs))]
+                  if (row_day is None or row_day in period)
+                  and (issue.amount is None or eligible(issue.amount, mode, tariffs=tariffs))]
         for rows in self.orders.values():
             selected = [
-                row for row in rows if row.day == day and (row.payment or row.error)
+                row for row in rows if row.day in period and (row.payment or row.error)
                 and row.belongs_to(mode, tariffs=tariffs, other_tariffs=other_tariffs)
             ]
             if not selected:
@@ -219,7 +251,8 @@ class PaymentFile:
                 ordered = sorted(entries, key=lambda p: (key(p.surname), key(p.name), p.order_id))
                 class_groups.append(ClassPayments(label, tuple(ordered)))
             schools.append(SchoolPayments(name, tuple(class_groups)))
-        return DailyReport(day, tuple(schools), tuple(sorted(review, key=lambda r: (r.sheet, r.row))), mode, tariffs)
+        return DailyReport(day, tuple(schools), tuple(sorted(review, key=lambda r: (r.sheet, r.row))),
+                           mode, tariffs, end_day)
 
 
 def natural_key(text: str) -> tuple:

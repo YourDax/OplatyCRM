@@ -44,12 +44,14 @@ class ClassProgress:
                 ON CONFLICT(path, day) DO UPDATE SET opened_at = excluded.opened_at
             """, (str(source), day.isoformat(), datetime.now().astimezone().isoformat()))
 
-    def recent_reports(self):
+    def recent_reports(self, *, include_periods=False):
         with self.database() as database:
             self.create_history(database)
             return database.execute("""
-                SELECT path, day, opened_at FROM recent_reports ORDER BY julianday(opened_at) DESC, rowid DESC
-            """).fetchall()
+                SELECT path, day, opened_at FROM recent_reports
+                WHERE ? OR instr(day, '/') = 0
+                ORDER BY julianday(opened_at) DESC, rowid DESC
+            """, (include_periods,)).fetchall()
 
     @staticmethod
     def create_history(database):
