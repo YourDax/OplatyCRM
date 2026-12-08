@@ -78,7 +78,8 @@ class ActionRow(QWidget):
 
 
 class PaymentsTable(QAbstractTableModel):
-    columns = ("Имя в выгрузке", "Оплата", "Поз.", "Сверка")
+    columns = ("Имя в выгрузке", "Оплата", "Поз.", "Сверка", "Дата")
+    date_column = len(columns) - 1
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -87,6 +88,7 @@ class PaymentsTable(QAbstractTableModel):
         self.reviews = {}
         self.tariffs = PaymentMode.NEW_YEAR.tariffs
         self.warning = self.warning_text = None
+        self.date_format = None
 
     def set_rows(self, rows, statuses=None, reviews=None):
         self.beginResetModel()
@@ -117,6 +119,15 @@ class PaymentsTable(QAbstractTableModel):
                 return self.warning if role == Qt.ItemDataRole.BackgroundRole else self.warning_text
             return None
         status = self.statuses.get(row.order_id, "")
+        if index.column() == self.date_column:
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                return Qt.AlignmentFlag.AlignCenter
+            if row.day is not None and self.date_format:
+                if role == Qt.ItemDataRole.ToolTipRole:
+                    return row.day.strftime("%d.%m.%Y")
+                if role == Qt.ItemDataRole.DisplayRole:
+                    return row.day.strftime(self.date_format)
+            return None
         if role == Qt.ItemDataRole.ToolTipRole:
             return review or ("Сумма или состав заказа требуют проверки" if tariff_review else status)
         if role != Qt.ItemDataRole.DisplayRole:
@@ -140,7 +151,7 @@ def demo_report(day: date, mode: PaymentMode, tariffs=None) -> DailyReport:
         for grade in range(1, 11):
             rows = tuple(
                 Payment(name, str(grade), "А", f"Ученик {number:02}", tariffs[(number - 1) % len(tariffs)],
-                        1, f"{school:02}{grade:02}{number:02}")
+                        1, f"{school:02}{grade:02}{number:02}", day=day)
                 for number in range(1, 26)
             )
             classes.append(ClassPayments(f"{grade} А", rows))
@@ -398,6 +409,8 @@ class Preview(QMainWindow, QtEditing):
         table.setModel(self.payments)
         table.verticalHeader().hide()
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(PaymentsTable.date_column, QHeaderView.ResizeMode.ResizeToContents)
+        table.setColumnHidden(PaymentsTable.date_column, True)
         table.setTextElideMode(Qt.TextElideMode.ElideRight)
         for column, width in enumerate((76, 40, 90), 1):
             table.setColumnWidth(column, width)
@@ -1318,17 +1331,30 @@ class Preview(QMainWindow, QtEditing):
         view = QTreeView()
         view.setRootIsDecorated(False)
         model = QStandardItemModel(view)
-        model.setHorizontalHeaderLabels(("Имя в выгрузке", "Школа", "Оплата", "Карточка", "Сверка"))
+        columns = ("Имя в выгрузке", "Школа", "Оплата", "Карточка", "Сверка")
+        date_format = self.period.payment_date_format
+        model.setHorizontalHeaderLabels((*columns, "Дата") if date_format else columns)
         view.setModel(model)
-        for column, width in enumerate((220, 180, 90, 260, 230)):
+        for column, width in enumerate((220, 180, 90, 230 if date_format else 260, 230)):
             view.setColumnWidth(column, width)
+        if date_format:
+            view.header().setStretchLastSection(False)
+            view.header().setSectionResizeMode(len(columns), QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(view)
 
         def refresh(row=0):
             model.removeRows(0, model.rowCount())
             for item in self.comparison.rows:
-                model.appendRow([self.make_item(value) for value in (item.payment.name, item.payment.school,
-                                money(item.payment.amount), item.deal.title if item.deal else "", item.status)])
+                payment = item.payment
+                cells = [self.make_item(value) for value in (payment.name, payment.school,
+                         money(payment.amount), item.deal.title if item.deal else "", item.status)]
+                if date_format:
+                    day = self.make_item(payment.day.strftime(date_format) if payment.day else "")
+                    day.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if payment.day:
+                        day.setToolTip(payment.day.strftime("%d.%m.%Y"))
+                    cells.append(day)
+                model.appendRow(cells)
             view.setCurrentIndex(model.index(row, 0))
 
         def choose_deal():
@@ -1588,6 +1614,8 @@ class Preview(QMainWindow, QtEditing):
                       else DailyReport(period.start, (), (), mode, tariffs))
             report = replace(report, end_day=period.end)
         self.payments.tariffs = report.tariffs
+        self.payments.date_format = period.payment_date_format
+        self.payment_table.setColumnHidden(PaymentsTable.date_column, self.payments.date_format is None)
         self.base_report = report
         self.report = report = replace(report, schools=tuple(
             replace(school, classes=tuple(

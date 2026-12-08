@@ -81,6 +81,7 @@ class Payment:
     quantity: int | Decimal | None
     order_id: str
     payment_date_export: bool = False
+    day: date | None = None
 
     def is_single_tariff(self, mode: PaymentMode = PaymentMode.NEW_YEAR, *, tariffs=None) -> bool:
         return self.amount in (mode.tariffs if tariffs is None else tariffs) and (
@@ -179,6 +180,12 @@ class PaymentPeriod:
     def label(self) -> str:
         start = self.start.strftime("%d.%m.%Y")
         return start if self.start == self.end else f"{start} — {self.end:%d.%m.%Y}"
+
+    @property
+    def payment_date_format(self) -> str | None:
+        if self.start == self.end:
+            return None
+        return "%d.%m" if self.start.year == self.end.year else "%d.%m.%y"
 
 
 @dataclass(frozen=True)
@@ -349,7 +356,7 @@ def read_row(fields: dict, sheet: str, index: int, orders: dict, review: list,
                 error = "Не заполнены поля: " + ", ".join(missing)
             else:
                 payment = Payment(school, grade, letter, name, int(amount), quantity, order_id,
-                                  payment_date_export=payment_date_export)
+                                  payment_date_export=payment_date_export, day=day)
 
     signature = (
         day, status, currency, amount, key(school), key(grade), key(letter), key(name), key(products),

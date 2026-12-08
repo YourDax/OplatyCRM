@@ -17,7 +17,7 @@ except ModuleNotFoundError as error:
 
 from appearance import Appearance, SCHEMES
 from crm_browser import Card, CrmSnapshot, DebtUpdate, Note
-from qt_preview import Preview
+from qt_preview import PaymentsTable, Preview
 from payment_mode import PaymentMode, load_tariffs
 from excel_report import AMBER, create_workbook
 import test_payments
@@ -102,12 +102,19 @@ class QtMigrationTests(unittest.TestCase):
         self.assertEqual(dialog_state["preset"], (QDate.currentDate().addDays(-2), QDate.currentDate().addDays(-1)))
         self.assertEqual(window.report.count, 2)
         self.assertEqual(window.period_button.text(), "01.12.2026 — 03.12.2026")
+        column = PaymentsTable.date_column
+        self.assertFalse(window.payment_table.isColumnHidden(column))
+        date_cells = [window.payments.index(row, column) for row in range(2)]
+        self.assertCountEqual([cell.data() for cell in date_cells], ["01.12", "03.12"])
+        self.assertCountEqual([cell.data(Qt.ItemDataRole.ToolTipRole) for cell in date_cells],
+                              ["01.12.2026", "03.12.2026"])
         key = window.progress_key(window.report.schools[0], window.report.schools[0].classes[0])
         window.progress().set_marked(window.period, [key], True)
 
         window.yesterday.click()
         yesterday = date.today() - timedelta(days=1)
         self.assertEqual((window.period.start, window.period.end), (yesterday, yesterday))
+        self.assertTrue(window.payment_table.isColumnHidden(column))
         self.assertNotIn(key, window.marked)
 
         def reopen_period():
@@ -127,6 +134,30 @@ class QtMigrationTests(unittest.TestCase):
         self.wait_for(window.open_file)
         self.assertEqual(window.report.count, 2)
         self.assertIn(key, window.marked)
+        self.assertFalse(window.payment_table.isColumnHidden(column))
+
+    def test_manual_payment_uses_the_selected_date_in_a_period_across_years(self):
+        window = self.window
+        window.set_period(date(2026, 11, 30), date(2027, 1, 1))
+        self.pick_class()
+
+        def add_payment():
+            dialog = self.app.activeModalWidget()
+            fields = [field for field in dialog.findChildren(QLineEdit) if field.parent() is dialog]
+            for field, value in zip(fields, ("Петров Пётр", "1600", "1")):
+                field.setText(value)
+            dialog.findChild(QDateEdit).setDate(QDate(2026, 12, 31))
+            dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+
+        QTimer.singleShot(0, add_payment)
+        window.payment_buttons[0].click()
+        column = PaymentsTable.date_column
+        self.assertEqual(window.payments.rowCount(), 2)
+        self.assertEqual(window.payments.index(0, column).data(), "30.11.26")
+        self.assertEqual(window.payments.index(1, column).data(), "31.12.26")
+        window.set_period(test_payments.DAY, test_payments.DAY)
+        self.assertEqual(window.payments.rowCount(), 1)
+        self.assertTrue(window.payment_table.isColumnHidden(column))
 
     def test_version_is_visible_in_both_modes_and_themes(self):
         window = self.window

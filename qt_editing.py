@@ -3,8 +3,9 @@ from dataclasses import replace
 from decimal import Decimal
 from uuid import uuid4
 
+from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
+    QDateEdit, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QVBoxLayout,
 )
 
@@ -45,6 +46,14 @@ class QtEditing:
         quantity = QLineEdit(str(original.quantity) if original and original.quantity is not None else "")
         for label, field in (("Имя участника", name), ("Оплата, ₽", amount), ("Позиций", quantity)):
             layout.addRow(label, field)
+        payment_date = None
+        if self.period.payment_date_format and (add or original.order_id.startswith("manual-")):
+            day = original.day if original and original.day else self.period.end
+            payment_date = QDateEdit(QDate(day))
+            payment_date.setDisplayFormat("dd.MM.yyyy")
+            payment_date.setCalendarPopup(True)
+            payment_date.setDateRange(QDate(self.period.start), QDate(self.period.end))
+            layout.addRow("Дата оплаты", payment_date)
 
         def save():
             person = name.text().strip()
@@ -65,7 +74,10 @@ class QtEditing:
                 positions = int(count) if count == count.to_integral_value() else count
             school, group = self.current_class
             values = dict(name=person, amount=int(rubles), quantity=positions)
+            if payment_date is not None:
+                values["day"] = payment_date.date().toPython()
             if add:
+                values.setdefault("day", self.period.start)
                 base_school = next(item for item in self.base_report.schools if item.name == school.name)
                 template = next(item for item in base_school.classes if item.label == group.label).payments[0]
                 payments = (*group.payments, replace(template, **values, order_id=f"manual-{uuid4().hex}",

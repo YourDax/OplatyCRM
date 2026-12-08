@@ -187,6 +187,9 @@ class PaymentTests(unittest.TestCase):
         self.assertCountEqual([payment.quantity for payment in groups[0].payments], [1, 2, 12])
         self.assertEqual([issue.row for issue in report.review], [11, 12, 13, 14, 15])
         self.assertEqual(data.report(date(2026, 12, 1)).count, 1)
+        period_report = data.report(DAY, end_day=date(2026, 12, 1))
+        self.assertCountEqual([payment.day for payment in period_report.schools[0].classes[0].payments],
+                              [DAY, DAY, date(2026, 12, 1)])
 
     def test_missing_columns(self):
         with self.assertRaisesRegex(ImportErrorXlsx, "price"):
