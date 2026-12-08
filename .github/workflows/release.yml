@@ -29,7 +29,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Oplati-Windows
-          path: dist/Oplati.exe
+          path: |
+            dist/Oplati.exe
+            dist/Oplati-portable.exe
           if-no-files-found: error
 
   publish:
@@ -44,15 +46,55 @@ jobs:
         with:
           name: Oplati-Windows
           path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyInstaller==6.19.0
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = (Get-Content VERSION -Raw).Trim()
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $version" }
-          $currentTag = gh release view --json tagName --jq .tagName
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=30" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "Could not read release metadata." }
+          $previous = $releases | Where-Object { !$_.draft -and !$_.prerelease -and $_.tag_name -match '^v\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.tag_name.Substring(1) } -Descending | Select-Object -First 1
           $latestOption = '--latest'
-          if ($LASTEXITCODE -eq 0 -and $currentTag -match '^v(\d+\.\d+\.\d+)$') {
-            if ([version]$version -lt [version]$Matches[1]) { $latestOption = '--latest=false' }
+          if ($previous -and [version]$version -lt [version]$previous.tag_name.Substring(1)) {
+            $latestOption = '--latest=false'
           }
-          gh release create "v$version" dist/Oplati.exe --target $env:GITHUB_SHA --title "Oplati v$version" --generate-notes $latestOption
+          $assets = @('dist/Oplati.exe', 'dist/Oplati-portable.exe')
+          if ($previous -and $latestOption -eq '--latest') {
+            $base = $previous.assets | Where-Object { $_.name -eq 'Oplati-portable.exe' } | Select-Object -First 1
+            if ($base -and $base.digest -match '^sha256:[a-f0-9]{64}$') {
+              gh release download $previous.tag_name --pattern $base.name --output dist/previous.exe
+              if ($LASTEXITCODE -eq 0) {
+                $baseHash = (Get-FileHash dist/previous.exe).Hash.ToLowerInvariant()
+                if ($base.digest -ne "sha256:$baseHash") { throw "Previous EXE failed verification." }
+                python build_update_patch.py dist/previous.exe dist/Oplati-portable.exe $previous.tag_name.Substring(1) dist
+                if ($LASTEXITCODE -ne 0) { throw "Update patch verification failed." }
+                $assets += @(Get-ChildItem dist -Filter 'Oplati-from-v*.zip' | ForEach-Object FullName)
+              }
+            }
+          }
+          $tag = "v$version"
+          gh release create $tag @assets --draft --target $env:GITHUB_SHA --title "Oplati v$version" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "Could not create the draft release." }
+          $verified = $false
+          for ($attempt = 0; $attempt -lt 6 -and !$verified; $attempt++) {
+            $uploaded = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=30" | ConvertFrom-Json |
+              Where-Object tag_name -eq $tag | Select-Object -ExpandProperty assets
+            $verified = $LASTEXITCODE -eq 0 -and @($uploaded).Count -eq $assets.Count
+            foreach ($path in $assets) {
+              $file = Get-Item $path
+              $digest = 'sha256:' + (Get-FileHash $path).Hash.ToLowerInvariant()
+              $found = $uploaded | Where-Object {
+                $_.name -eq $file.Name -and $_.state -eq 'uploaded' -and $_.size -eq $file.Length -and $_.digest -eq $digest
+              }
+              if (!$found) { $verified = $false }
+            }
+            if (!$verified) { Start-Sleep -Seconds 2 }
+          }
+          if (!$verified) { throw "Draft release assets failed size or SHA-256 verification." }
+          gh release edit $tag --draft=false $latestOption
           if ($LASTEXITCODE -ne 0) { throw "Release publication failed." }

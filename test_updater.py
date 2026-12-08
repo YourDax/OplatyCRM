@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
+from zipfile import ZipFile
 
 import updater
 
@@ -28,6 +29,22 @@ def release():
             "size": len(PAYLOAD),
         }],
     }
+
+
+def asset(name, payload):
+    return {
+        "name": name, "state": "uploaded",
+        "browser_download_url": f"{updater.RELEASE_DOWNLOAD}/v{VERSION}/{name}",
+        "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+        "size": len(payload),
+    }
+
+
+def partial_response(start, data, size, *, range_start=None):
+    response = io.BytesIO(data)
+    response.status = 206
+    response.headers = {"Content-Range": f"bytes {start if range_start is None else range_start}-{size - 1}/{size}"}
+    return response
 
 
 class UpdateTests(unittest.TestCase):
@@ -57,15 +74,94 @@ class UpdateTests(unittest.TestCase):
                         self.assertEqual(list((root / VERSION).iterdir()), [])
 
     def test_retries_metadata_and_interrupted_download(self):
+        size = len(PAYLOAD)
         with tempfile.TemporaryDirectory() as directory:
             responses = [URLError("temporary"), io.BytesIO(json.dumps(release()).encode()),
-                         io.BytesIO(PAYLOAD[:4]), io.BytesIO(PAYLOAD)]
+                         io.BytesIO(PAYLOAD[:4]), partial_response(4, PAYLOAD[4:], size)]
             with (patch.object(updater, "fetch", side_effect=responses) as fetch,
                   patch.object(updater.time, "sleep")):
                 build = updater.stage_release(Path(directory), "1.0.0", lambda _: None)
             self.assertEqual((build / updater.APP_EXE).read_bytes(), PAYLOAD)
             self.assertFalse((build / "Oplati.download").exists())
             self.assertEqual(fetch.call_count, 4)
+            self.assertEqual(fetch.call_args.kwargs["offset"], 4)
+
+    def test_selects_portable_asset_and_keeps_legacy_download_compatible(self):
+        data = release()
+        legacy = data["assets"][0]
+        self.assertIsNone(updater.select_asset(data, "2.0.0", allow_legacy=False))
+        portable = asset(updater.PORTABLE_EXE, PAYLOAD * 2)
+        data["assets"].append(portable)
+        version, selected = updater.select_asset(data, "2.0.0")
+        self.assertEqual(version, VERSION)
+        self.assertEqual(selected["digest"], portable["digest"])
+        self.assertEqual(legacy["name"], "Oplati.exe")
+        portable["digest"] = "missing"
+        self.assertIsNone(updater.select_asset(data, "2.0.0"))
+
+    def test_cancellation_keeps_partial_for_the_next_start(self):
+        control = updater.UpdateControl()
+        payload = b"first chunk" + b"second chunk"
+        target = asset(updater.PORTABLE_EXE, payload)
+
+        class CancelledResponse(io.BytesIO):
+            def read1(self, _):
+                position = self.tell()
+                if position:
+                    control.skip()
+                return self.read(len(b"first chunk"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(updater, "fetch", return_value=CancelledResponse(payload)):
+                with self.assertRaises(updater.UpdateSkipped):
+                    updater.download_asset(root, target, lambda _: None, control)
+            partial, = root.glob("*.download")
+            self.assertEqual(partial.read_bytes(), b"first chunk")
+            with patch.object(updater, "fetch", return_value=io.BytesIO(payload)) as fetch:
+                # HTTP 200 instead of 206 must restart cleanly.
+                updater.download_asset(root, target, lambda _: None, updater.UpdateControl())
+                self.assertEqual(fetch.call_args.kwargs["offset"], len(b"first chunk"))
+            self.assertEqual(partial.read_bytes(), payload)
+
+    def test_wrong_content_range_discards_partial_and_restarts(self):
+        target = asset(updater.PORTABLE_EXE, PAYLOAD)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / f"{target['digest'][7:]}.download").write_bytes(PAYLOAD[:4])
+            with (patch.object(updater, "fetch", side_effect=[
+                      partial_response(4, PAYLOAD[4:], len(PAYLOAD), range_start=3), io.BytesIO(PAYLOAD)
+                  ]) as fetch, patch.object(updater.time, "sleep")):
+                staged = updater.retry_network(
+                    lambda: updater.download_asset(root, target, lambda _: None, updater.UpdateControl()))
+            self.assertEqual(staged.read_bytes(), PAYLOAD)
+            self.assertEqual([call.kwargs["offset"] for call in fetch.call_args_list], [4, 0])
+
+    def test_patch_matches_exact_base_and_falls_back_to_latest_complete_exe(self):
+        original, output = b"a" * 2048, b"a" * 2048 + b"updated"
+        name = f"Oplati-from-v{updater.VERSION}-{hashlib.sha256(original).hexdigest()}.zip"
+        patch_archive = io.BytesIO()
+        with ZipFile(patch_archive, "w") as archive:
+            archive.writestr("ranges.json", json.dumps([[0, len(original)], [None, len(b"updated")]]))
+            archive.writestr("data.bin", b"updated")
+        for scenario in ("valid", "corrupt", "different base"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                base = root / updater.APP_EXE
+                base.write_bytes(original if scenario != "different base" else b"other release")
+                payload = patch_archive.getvalue() if scenario != "corrupt" else b"bad zip"
+                portable = asset(updater.PORTABLE_EXE, output)
+                delta = asset(name, payload)
+                data = release()
+                data["assets"].extend((portable, delta))
+                responses = {updater.RELEASE_API: json.dumps(data).encode(),
+                             portable["browser_download_url"]: output, delta["browser_download_url"]: payload}
+                with patch.object(updater, "fetch", side_effect=lambda url, **_: io.BytesIO(responses[url])) as fetch:
+                    build = updater.stage_release(root, updater.VERSION, lambda _: None, base=base)
+                self.assertEqual((build / updater.APP_EXE).read_bytes(), output)
+                urls = [call.args[0] for call in fetch.call_args_list]
+                self.assertEqual(delta["browser_download_url"] in urls, scenario != "different base")
+                self.assertEqual(portable["browser_download_url"] in urls, scenario != "valid")
 
     @unittest.skipUnless(sys.platform == "win32", "Windows startup lock")
     def test_retries_previously_failed_release_after_cooldown(self):

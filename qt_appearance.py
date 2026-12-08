@@ -104,7 +104,7 @@ class StartupSplash(QDialog):
         super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint)
         self.appearance = appearance
         self.setWindowTitle("Оплаты по школам")
-        self.setFixedSize(460, 142)
+        self.setFixedSize(460, 172)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(25, 16, 25, 16)
@@ -129,6 +129,8 @@ class StartupSplash(QDialog):
         self.status.setWordWrap(True)
         self.status.setStyleSheet(f"color: {palette.header_muted}")
         copy.addWidget(self.status)
+        self.skip_update = QPushButton("Открыть текущую версию")
+        copy.addWidget(self.skip_update, alignment=Qt.AlignmentFlag.AlignLeft)
         copy.addStretch()
         layout.addLayout(copy, 1)
 

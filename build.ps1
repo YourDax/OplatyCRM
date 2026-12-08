@@ -22,12 +22,24 @@ try {
 
     $versionFile = Join-Path $PSScriptRoot "VERSION"
     $iconFile = Join-Path $PSScriptRoot "oplati.ico"
-    $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati",
+    $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati-portable",
                  "--icon", $iconFile, "--add-data", "${iconFile}:.",
                  "--collect-data", "playwright", "--add-data", "${versionFile}:.", "--workpath", ".build\work-crm",
                  "--specpath", ".build", "--distpath", $OutputDirectory, "qt_preview.py")
     & $Python -S -m PyInstaller @options
     if ($LASTEXITCODE -ne 0) { throw "Windows build failed." }
+
+    $bridgeOptions = @("--noconfirm", "--windowed", "--onefile", "--optimize", "2", "--name", "Oplati",
+                       "--icon", $iconFile,
+                       "--exclude-module", "multiprocessing", "--exclude-module", "decimal",
+                       "--exclude-module", "bz2", "--exclude-module", "lzma", "--exclude-module", "xml",
+                       "--add-data", "${versionFile}:.", "--workpath", ".build\work-bridge",
+                       "--specpath", ".build", "--distpath", $OutputDirectory, "update_bridge.py")
+    & $Python -S -m PyInstaller @bridgeOptions
+    if ($LASTEXITCODE -ne 0) { throw "Update bridge build failed." }
+    if ((Get-Item (Join-Path $OutputDirectory "Oplati.exe")).Length -gt 12000000) {
+        throw "Update bridge exceeds 12 MB."
+    }
 }
 finally {
     $env:PYTHONPATH = $previousPythonPath

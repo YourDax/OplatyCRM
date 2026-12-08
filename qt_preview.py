@@ -1805,14 +1805,27 @@ def main():
         messages = SimpleQueue()
         errors = []
         pool = ThreadPoolExecutor(max_workers=1)
-        result = pool.submit(updater.select_version, local / "Oplati" / "updates", sys.argv[1:],
-                             messages.put, Path(sys.executable), report_error=errors.append)
+        control = updater.UpdateControl()
+        result = pool.submit(updater.select_version, local / "Oplati" / "updates" / "portable", sys.argv[1:],
+                             messages.put, Path(sys.executable), report_error=errors.append, control=control)
         pool.shutdown(wait=False)
 
+        def skip_update():
+            if control.skip():
+                open_window()
+                status.close()
+
+        status.skip_update.clicked.connect(skip_update)
+
         def poll():
+            if control.cancelled.is_set():
+                return
             try:
                 while True:
-                    status.status.setText(messages.get_nowait())
+                    message = messages.get_nowait()
+                    status.status.setText(message)
+                    if message.startswith("Запускаю"):
+                        status.skip_update.setEnabled(False)
             except Empty:
                 pass
             if not result.done():
