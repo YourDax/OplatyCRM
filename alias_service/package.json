@@ -1,0 +1,13 @@
+{
+  "name": "oplati-school-alias-service",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node --check server.mjs",
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "express": "5.1.0",
+    "pg": "8.16.3"
+  }
+}

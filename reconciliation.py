@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,6 +12,7 @@ from zipfile import BadZipFile
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
+from alias_cloud_protocol import normalize
 from name_matching import NAME_RE, match_names, normalize_name
 from payment_mode import PaymentMode
 from payments import DailyReport, ImportErrorXlsx, Payment, clean
@@ -36,12 +36,6 @@ EMPTY_DEBT = {"нет", "нет долга", "нет долгов", "долго�
 CONFIRMED_MATCHES = {"Совпали имя и фамилия", "Однозначная фамилия в списке", "Подтверждено менеджером"}
 RETAINED_ROWS = "Не распознано полностью, сохранено строк"
 SCHOOL_NAMES_KEY = "_school_names"
-
-
-def normalize(value: object) -> str:
-    text = unicodedata.normalize("NFKC", str(value) if value is not None else "")
-    text = "".join(char for char in text if unicodedata.category(char) != "Cf")
-    return clean(text).casefold().replace("ё", "е")
 
 
 def class_key(label: str) -> str:

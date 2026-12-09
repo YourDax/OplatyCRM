@@ -1,0 +1,11 @@
+[project]
+id = "01a25be3-879a-783b-b9aa-052763d904df"
+name = "oplati-school-aliases"
+
+[build]
+command = "npm run build"
+
+[deploy]
+compute = "process"
+entry = "server.mjs"
+health_check_path = "/health"
