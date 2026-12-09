@@ -6,6 +6,7 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -167,6 +168,10 @@ class Reconciliation:
     rows: tuple[ReconciliationRow, ...]
     issues: tuple[DealIssue, ...]
     deal_count: int
+
+    @cached_property
+    def rows_by_order(self):
+        return {row.payment.order_id: row for row in self.rows}
 
 
 @dataclass(frozen=True)

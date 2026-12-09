@@ -5,6 +5,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -55,6 +56,7 @@ class CrmHttpError(CrmError):
             401: "Сессия amoCRM недоступна. Проверьте вход в браузере.",
             403: "amoCRM отказала в доступе. Проверьте права на карточку и примечание.",
             404: "Карточка или примечание недоступны.",
+            429: "amoCRM ограничила частоту запросов. Подождите и обновите сверку.",
         }.get(status, f"amoCRM вернула ошибку {status}.")
         super().__init__(message)
 
@@ -88,6 +90,10 @@ class Card:
         return tuple(notes)
 
     def as_deal(self):
+        return self._parsed_deal
+
+    @cached_property
+    def _parsed_deal(self):
         code, grade = deal_key(self.title)
         blocks = (*self.other_lists, *(block for note in self.notes for block in roster_blocks(note.text, grade)))
         orders = list(dict.fromkeys(block for block in blocks if not DEBT.match(block)))
@@ -442,20 +448,40 @@ class BrowserCrm:
         origin_url = urlsplit(self.origin)
         if (page_url.scheme, page_url.netloc) != (origin_url.scheme, origin_url.netloc):
             raise CrmError("Войдите в рабочий аккаунт amoCRM в открытом браузере.")
-        return self.page.evaluate("""async (paths) => {
+
+        def fetch(batch):
+            self.check_stop()
+            return self.page.evaluate("""async (paths) => {
             const headers = {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
             return Promise.all(paths.map(async path => {
                 try {
-                    const response = await fetch(path, {headers, credentials: 'same-origin',
+                    const response = await fetch(path, {headers, credentials: 'same-origin', cache: 'no-store',
                         signal: AbortSignal.timeout(12000)});
                     if (response.status === 204) return [204, null];
                     const contentType = response.headers.get('Content-Type') || '';
-                    return [response.status, contentType.includes('json') ? await response.json() : null];
+                    const retryAfter = response.headers.get('Retry-After');
+                    const seconds = retryAfter && (/^[0-9]+$/.test(retryAfter)
+                        ? Number(retryAfter) : Math.max(0, (Date.parse(retryAfter) - Date.now()) / 1000));
+                    const data = response.ok && contentType.includes('json') ? await response.json() : null;
+                    return [response.status, data, seconds];
                 } catch {
                     return [null, null];
                 }
             }));
-        }""", paths)
+        }""", batch)
+
+        results = fetch(paths)
+        delays = {}
+        for index, (status, _, *retry_after) in enumerate(results):
+            delay = retry_after[0] if retry_after and retry_after[0] is not None else 0
+            if status in (None, 408, 429, 500, 502, 503, 504) and 0 <= delay <= 2:
+                delays[index] = delay
+        if delays:
+            cancel = self._scan_cancel if self._scan_page is self.page else self.stop
+            cancel.wait(max(0.75, *delays.values()))
+            for index, result in zip(delays, fetch([paths[index] for index in delays])):
+                results[index] = result
+        return [result[:2] for result in results]
 
     @staticmethod
     def response_data(result):
@@ -589,6 +615,8 @@ class BrowserCrm:
         feed = self.page.locator(".js-card-feed, .card-holder__feed").first
         feed.locator(".feed-compose, .feed-note-wrapper").first.wait_for(state="attached", timeout=5000)
         lists = set()
+        seen_tasks = set()
+        seen_messages = set()
         load_more = feed.locator(".js-feed-load-more:visible").first
         while True:
             self.check_stop()
@@ -599,15 +627,20 @@ class BrowserCrm:
                     ? [description?.innerHTML || '', result?.innerHTML || '']
                     : [task.querySelector('.feed-note__body')?.innerHTML || '', ''];
             })""")
-            for description, result in tasks:
-                lists.update(task_roster_blocks(description, result, grade))
-            for message in feed.locator(FEED_MESSAGES).evaluate_all("""elements => elements
+            for description, result in map(tuple, tasks):
+                if (description, result) not in seen_tasks:
+                    seen_tasks.add((description, result))
+                    lists.update(task_roster_blocks(description, result, grade))
+            messages = feed.locator(FEED_MESSAGES).evaluate_all("""elements => elements
                 .filter(element => element.getClientRects().length)
                 .map(element => {
                     const paragraphs = [...element.querySelectorAll('.feed-note__message_paragraph')];
                     return paragraphs.length ? paragraphs.map(p => p.innerHTML).join('<br>') : element.innerHTML;
-                })"""):
-                lists.update(roster_blocks(message, grade))
+                })""")
+            for message in messages:
+                if message not in seen_messages:
+                    seen_messages.add(message)
+                    lists.update(roster_blocks(message, grade))
             if not load_more.count():
                 return lists
             count = feed.locator(".feed-note-wrapper").count()
@@ -630,6 +663,8 @@ class BrowserCrm:
         invalid_cards = set()
         manual_ids = set()
         cache_updates = {}
+        searches = []
+        missing_schools = set()
 
         def read(id_):
             if id_ not in read_cards and id_ not in errors:
@@ -677,8 +712,17 @@ class BrowserCrm:
             if grades - found.keys() and (number := re.fullmatch(r"[^\W\d_]+[_-](\d+)", school_code)):
                 for grade, ids in self.find_school_leads(school_code, grades, number[1], headers, mode).items():
                     found.setdefault(grade, set()).update(ids)
+            searches.append((school_code, pending, found))
+            if grades - found.keys():
+                missing_schools.add(school_code)
+
+        fallback = self.pipeline_school_leads(missing_schools, mode) if missing_schools else {}
+        for school_code, pending, found in searches:
+            self.check_stop()
             for grade, groups in pending.items():
-                ids = found.get(grade, set())
+                candidates = fallback.get((school_code, grade), {})
+                headers.update(candidates)
+                ids = found.get(grade, set()) | candidates.keys()
                 for id_ in sorted(ids):
                     card = read(id_)
                     if id_ not in invalid_cards:
@@ -693,6 +737,24 @@ class BrowserCrm:
         issues = tuple(DealIssue(id_, headers.get(id_, ""), errors[id_])
                        for id_ in sorted((headers.keys() | manual_ids) & errors.keys()))
         return CrmSnapshot(tuple(cards[id_] for id_ in sorted(cards)), issues, tuple(cache_updates.items()))
+
+    def pipeline_school_leads(self, school_codes, mode):
+        # Multiword aliases share the same last token as the deal title.
+        by_suffix = {}
+        for code in school_codes:
+            by_suffix.setdefault(code.split()[-1], []).append(code)
+        found = {}
+        filters = {"filter[pipeline_id]": self.pipeline_id, "order[id]": "asc"}
+        for lead in self.pages("/api/v4/leads", "leads", **filters):
+            if not self.allowed(lead, mode):
+                continue
+            title = lead["name"]
+            suffix, _ = deal_key(title)
+            for code in by_suffix.get(suffix, ()):
+                _, grade = deal_key(title, code)
+                if grade:
+                    found.setdefault((code, grade), {})[str(lead["id"])] = title
+        return found
 
     def find_school_leads(self, school_code, grades, query, headers, mode):
         found = {}

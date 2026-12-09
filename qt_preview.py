@@ -138,6 +138,49 @@ class PaymentsTable(QAbstractTableModel):
         return (row.name, money(row.amount), quantity, status)[index.column()]
 
 
+class ComparisonTable(QAbstractTableModel):
+    def __init__(self, parent, date_format):
+        super().__init__(parent)
+        self.date_format = date_format
+        columns = ("Имя в выгрузке", "Школа", "Оплата", "Карточка", "Сверка")
+        self.columns = (*columns, "Дата") if date_format else columns
+        self.rows = ()
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.columns)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.columns[section]
+        return super().headerData(section, orientation, role)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self.rows[index.row()]
+        payment = row.payment
+        column = index.column()
+        if column == 5:
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                return Qt.AlignmentFlag.AlignCenter
+            if role == Qt.ItemDataRole.ToolTipRole and payment.day:
+                return payment.day.strftime("%d.%m.%Y")
+        if role == Qt.ItemDataRole.DisplayRole:
+            if column == 5:
+                return payment.day.strftime(self.date_format) if payment.day else ""
+            return (payment.name, payment.school, money(payment.amount),
+                    row.deal.title if row.deal else "", row.status)[column]
+        return None
+
+
 def money(amount):
     return f"{amount:,}".replace(",", " ") + " ₽"
 
@@ -994,16 +1037,7 @@ class Preview(QMainWindow, QtEditing):
                 snapshot = self.browser.search(report, mappings, aliases, cached_deals=cached, refresh=full_search)
             if cancel.is_set():
                 raise CrmRefreshCancelled()
-            if snapshot.cache_updates and self.release_build():
-                for key, value in snapshot.cache_updates:
-                    if value is None:
-                        cached.pop(key, None)
-                    else:
-                        cached[key] = value
-                try:
-                    save_mappings(cache_path, cached)
-                except OSError:
-                    pass
+            snapshot.as_crm()
             return snapshot
 
         future = self.crm_pool.submit(load)
@@ -1038,6 +1072,18 @@ class Preview(QMainWindow, QtEditing):
             elif snapshot is None:
                 message = "Войдите в открытом браузере, загрузите Excel и обновите amoCRM."
             else:
+                if snapshot.cache_updates and self.release_build():
+                    cache_path = self.current_mode.data_path(self.crm_dir / "crm-deal-cache.json")
+                    cached = load_mappings(cache_path)
+                    for key, value in snapshot.cache_updates:
+                        if value is None:
+                            cached.pop(key, None)
+                        else:
+                            cached[key] = value
+                    try:
+                        save_mappings(cache_path, cached)
+                    except OSError:
+                        pass
                 self.snapshot = self.reconciliation_snapshot = snapshot
                 self.crm_excluded = excluded
                 self.recompute_crm()
@@ -1330,38 +1376,25 @@ class Preview(QMainWindow, QtEditing):
         layout = QVBoxLayout(dialog)
         view = QTreeView()
         view.setRootIsDecorated(False)
-        model = QStandardItemModel(view)
-        columns = ("Имя в выгрузке", "Школа", "Оплата", "Карточка", "Сверка")
         date_format = self.period.payment_date_format
-        model.setHorizontalHeaderLabels((*columns, "Дата") if date_format else columns)
+        model = ComparisonTable(view, date_format)
         view.setModel(model)
         for column, width in enumerate((220, 180, 90, 230 if date_format else 260, 230)):
             view.setColumnWidth(column, width)
         if date_format:
             view.header().setStretchLastSection(False)
-            view.header().setSectionResizeMode(len(columns), QHeaderView.ResizeMode.ResizeToContents)
+            view.header().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(view)
 
         def refresh(row=0):
-            model.removeRows(0, model.rowCount())
-            for item in self.comparison.rows:
-                payment = item.payment
-                cells = [self.make_item(value) for value in (payment.name, payment.school,
-                         money(payment.amount), item.deal.title if item.deal else "", item.status)]
-                if date_format:
-                    day = self.make_item(payment.day.strftime(date_format) if payment.day else "")
-                    day.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if payment.day:
-                        day.setToolTip(payment.day.strftime("%d.%m.%Y"))
-                    cells.append(day)
-                model.appendRow(cells)
+            model.set_rows(self.comparison.rows)
             view.setCurrentIndex(model.index(row, 0))
 
         def choose_deal():
             selected = view.currentIndex()
             if not selected.isValid():
                 return
-            row = self.comparison.rows[selected.row()]
+            row = model.rows[selected.row()]
             deals = self.reconciliation_snapshot.as_crm().deals
             labels = [f"{deal.title} · {deal.deal_id}" for deal in deals]
             if not labels:
@@ -1384,7 +1417,7 @@ class Preview(QMainWindow, QtEditing):
             selected = view.currentIndex()
             if not selected.isValid():
                 return
-            row = self.comparison.rows[selected.row()]
+            row = model.rows[selected.row()]
             if row.deal is None or not row.deal.people:
                 return
             person, ok = QInputDialog.getItem(dialog, "Подтвердить участника", "Участник",
@@ -1715,9 +1748,7 @@ class Preview(QMainWindow, QtEditing):
             rows = tuple(payment for item in group.classes for payment in item.payments)
         else:
             rows = group.payments if isinstance(group, ClassPayments) else ()
-        matches = {}
-        if self.comparison is not None:
-            matches = {row.payment.order_id: row for row in self.comparison.rows}
+        matches = self.comparison.rows_by_order if self.comparison is not None else {}
         self.current_class = (index.parent().data(self.entry_role), group) if isinstance(group, ClassPayments) else None
         self.class_view = None
         matched_rows = tuple(matches[payment.order_id] for payment in rows if payment.order_id in matches)

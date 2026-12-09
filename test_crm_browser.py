@@ -295,8 +295,10 @@ class BrowserCrmTest(unittest.TestCase):
                 self.assertEqual(alias.casefold(), crm.school_queries[-1])
                 comparison = reconcile(report, snapshot.as_crm(), school_aliases=aliases)
                 self.assertEqual(expected, comparison.rows[0].deal.deal_id)
-        crm.search(self.report, {}, {self.payment.school.casefold(): "  "})
-        self.assertEqual("1101", crm.school_queries[-1])
+        crm.school_queries.clear()
+        snapshot = crm.search(self.report, {}, {self.payment.school.casefold(): "  "})
+        self.assertEqual(["1101", None], crm.school_queries)
+        self.assertEqual((), snapshot.cards)
 
     def test_numeric_query_finds_exact_multipletter_class_alias(self):
         class TokenizingCrm(FixtureCrm):
@@ -325,6 +327,54 @@ class BrowserCrmTest(unittest.TestCase):
         mapping = {mapping_key(self.payment): "9"}
         self.assertEqual("Сохранённая карточка недоступна",
                          reconcile(self.report, snapshot, mapping, require_saved_mapping=True).rows[0].status)
+
+    def test_missing_schools_use_one_paginated_pipeline_scan_with_retry(self):
+        crm = BrowserCrm(Path("unused"), origin="https://crm.test")
+        crm.pipeline_id = "7"
+        alias_school = replace(self.report.schools[0], name="Новый учебный центр")
+        report = replace(self.report, schools=(self.report.schools[0], alias_school))
+        aliases = {normalize(alias_school.name): "Центр 10"}
+        first = self.target
+        second = lead(2, "НГ 1б центр 10-сп2")
+        headers = []
+        with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
+            crm.context = browser.new_context()
+
+            def serve(route):
+                url = urlsplit(route.request.url)
+                query = parse_qs(url.query)
+                if url.path == "/api/v4/leads":
+                    filters = query.get("filter[pipeline_id]", [])
+                    term = query.get("query", [None])[0]
+                    page = int(query["page"][0])
+                    headers.append((term, page, filters))
+                    if term:
+                        route.fulfill(status=204)
+                    elif page == 1:
+                        route.fulfill(json={"_embedded": {"leads": [first, lead(3, "НГ 1б центр 10", pipeline=8)]},
+                                            "_links": {"next": {"href": "/next"}}})
+                    elif sum(term is None and page == 2 for term, page, _ in headers) == 1:
+                        route.fulfill(status=503, headers={"Retry-After": "0"})
+                    else:
+                        route.fulfill(json={"_embedded": {"leads": [second, lead(4, "НГ 1б центр 10", tagged=False)]}})
+                elif url.path in ("/api/v4/leads/1", "/api/v4/leads/2"):
+                    route.fulfill(json=first if url.path.endswith("1") else second)
+                elif url.path.startswith("/api/"):
+                    route.fulfill(status=204)
+                else:
+                    route.fulfill(content_type="text/html",
+                                  body='<main class="js-card-feed"><div class="feed-compose"></div></main>')
+
+            crm.context.route("https://crm.test/**", serve)
+            crm.page = crm.context.new_page()
+            crm.navigate("/dashboard/")
+            with crm.background_search(Event(), lambda: None):
+                snapshot = crm.search(report, {}, aliases)
+
+        self.assertEqual(["1", "2"], [card.id for card in snapshot.cards])
+        self.assertEqual((), snapshot.issues)
+        self.assertEqual([("1101", 1, ["7"]), ("центр 10", 1, ["7"]),
+                          (None, 1, ["7"]), (None, 2, ["7"]), (None, 2, ["7"])], headers)
 
     def test_existing_note_prefills_editor_without_saving(self):
         order = Note("10", "Список\n1. Иванов Иван\n2. Петров Пётр", 1)
