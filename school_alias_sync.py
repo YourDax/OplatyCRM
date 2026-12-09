@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+import string
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +20,15 @@ TEAM_FOLDER_LINK = "https://cloud.mail.ru/public/eMTp/b8SNxJ487"
 TEAM_FOLDER_NAME = "Сокращения школ"
 TEAM_MARKER = "oplati-team.json"
 JOURNAL_FOLDER = "Oplati-School-Aliases"
+
+
+def windows_drive_roots():
+    if sys.platform != "win32":
+        return ()
+    from ctypes import windll
+
+    drives = windll.kernel32.GetLogicalDrives()
+    return tuple(f"{letter}:/" for index, letter in enumerate(string.ascii_uppercase) if drives & (1 << index))
 
 
 @dataclass(frozen=True)
