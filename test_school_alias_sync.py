@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from reconciliation import load_school_aliases, save_school_aliases
-from school_alias_sync import SchoolAliasSync
+from school_alias_sync import JOURNAL_FOLDER, TEAM_FOLDER_NAME, TEAM_MARKER, SchoolAliasSync
 
 
 class SchoolAliasSyncTest(unittest.TestCase):
@@ -55,6 +55,35 @@ class SchoolAliasSyncTest(unittest.TestCase):
         self.first.refresh()
         result = self.first.update([("школа а", "Школа А", "А_02")], based_on=opened_editor.revisions)
         self.assertEqual({"А_01", "А_02"}, set(result.conflicts["школа а"]))
+
+    def test_team_folder_autoconnects_and_only_writes_school_differences(self):
+        team_folder = self.shared / TEAM_FOLDER_NAME
+        team_folder.mkdir()
+        save_school_aliases(self.first.path, {"школа а": "А_01"}, {"школа а": "Школа А"})
+        save_school_aliases(self.second.path, {"школа а": "а_01", "школа б": "Б_02"}, {})
+        self.first.connect(team_folder)
+        journal = team_folder / JOURNAL_FOLDER
+        self.assertTrue((journal / TEAM_MARKER).is_file())
+        self.assertEqual(1, len(tuple(journal.glob("change-*.json"))))
+
+        self.second.drive_roots = (self.shared,)
+        joined = self.second.refresh()
+        self.assertEqual(str(team_folder), joined.folder)
+        self.assertEqual({"школа а": "А_01", "школа б": "Б_02"}, joined.aliases)
+        files = {path.name: path.read_bytes() for path in journal.iterdir()}
+        self.assertEqual(2, len(tuple(journal.glob("change-*.json"))))
+        local_mtime = self.second.state_path.stat().st_mtime_ns
+        self.second.refresh()
+        self.second.update([("школа а", "Школа А", "а_01"), ("школа в", "Школа В", None)])
+        self.assertEqual(local_mtime, self.second.state_path.stat().st_mtime_ns)
+        self.assertEqual(files, {path.name: path.read_bytes() for path in journal.iterdir()})
+        self.assertEqual("Б_02", self.first.refresh().aliases["школа б"])
+
+    def test_unmarked_team_folder_is_not_used_automatically(self):
+        (self.shared / TEAM_FOLDER_NAME).mkdir()
+        self.first.drive_roots = (self.shared,)
+        self.assertFalse(self.first.refresh().folder)
+        self.assertFalse(self.first.state_path.exists())
 
     def test_separate_cloud_replicas_keep_simultaneous_edits(self):
         replica = self.root / "second-replica"

@@ -11,7 +11,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
 
-from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QSize, QStorageInfo, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPalette, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
@@ -32,7 +32,7 @@ import updater
 from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import FESTIVE_COLORS, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner
 from qt_editing import QtEditing
-from school_alias_sync import SchoolAliasSync
+from school_alias_sync import SchoolAliasSync, TEAM_FOLDER_LINK
 from reconciliation import (
     SCHOOL_NAMES_KEY, load_mappings, load_school_aliases, mapping_key, normalize, reconcile,
     save_mappings,
@@ -228,7 +228,7 @@ class Preview(QMainWindow, QtEditing):
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         profile = local / ("Oplati" if self.release_build() else "OplatiQtPreview")
         self.crm_dir = local / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
-        self.alias_sync = SchoolAliasSync(self.crm_dir / "school-aliases.json")
+        self.alias_sync = SchoolAliasSync(self.crm_dir / "school-aliases.json", self.alias_drive_roots)
         browser_profile = self.crm_dir / "browser-profile" if self.release_build() else profile / "browser-profile"
         self.browser = BrowserCrm(browser_profile, startup_status=self.crm_startup_status.emit)
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
@@ -543,6 +543,14 @@ class Preview(QMainWindow, QtEditing):
         self.apply_appearance()
         QApplication.styleHints().colorSchemeChanged.connect(self.system_theme_changed)
         self.refresh()
+        if self.release_build() and not self.alias_sync.state_path.exists():
+            self.executor.submit(self.alias_sync.refresh)
+
+    def alias_drive_roots(self):
+        if not self.release_build():
+            return ()
+        return tuple(volume.rootPath() for volume in QStorageInfo.mountedVolumes()
+                     if volume.isReady() and volume.rootPath())
 
     @staticmethod
     def release_build():
@@ -1283,6 +1291,9 @@ class Preview(QMainWindow, QtEditing):
         sync_label = QLabel()
         sync_label.setWordWrap(True)
         layout.addWidget(sync_label)
+        cloud_link = QLabel(f'<a href="{TEAM_FOLDER_LINK}">Открыть папку «Сокращения школ» в Облаке Mail</a>')
+        cloud_link.setOpenExternalLinks(True)
+        layout.addWidget(cloud_link)
 
         def refresh():
             model.removeRows(0, model.rowCount())
@@ -1293,11 +1304,11 @@ class Preview(QMainWindow, QtEditing):
                         item if item is not None else "удалено" for item in shared.conflicts[key]
                     )
                 model.appendRow((self.make_item(shared.names.get(key, key), key), self.make_item(alias)))
-            label = f"Общая папка · {shared.folder}" if shared.folder else "Сокращения хранятся на этом компьютере."
+            label = (f"Общая папка · {shared.folder}" if shared.folder
+                     else "Общая папка появится после подключения в Облаке Mail для Windows.")
             if shared.offline:
                 label += "\nОбщая папка недоступна. Локальные изменения сохранены."
             sync_label.setText(label)
-            sync_button.setEnabled(bool(shared.folder))
 
         def finish(updated):
             nonlocal shared
@@ -1394,7 +1405,7 @@ class Preview(QMainWindow, QtEditing):
             controls.addWidget(button)
         layout.addLayout(controls)
         refresh()
-        if shared.folder:
+        if shared.folder or self.release_build():
             run(self.alias_sync.refresh)
         dialog.exec()
 

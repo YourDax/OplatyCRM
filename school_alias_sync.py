@@ -14,6 +14,10 @@ from reconciliation import load_school_aliases, normalize, save_school_aliases
 
 BATCH_NAME = re.compile(r"change-([0-9a-f]{32})\.json")
 REVISION_ID = re.compile(r"[0-9a-f]{32}:[0-9]+")
+TEAM_FOLDER_LINK = "https://cloud.mail.ru/public/eMTp/b8SNxJ487"
+TEAM_FOLDER_NAME = "Сокращения школ"
+TEAM_MARKER = "oplati-team.json"
+JOURNAL_FOLDER = "Oplati-School-Aliases"
 
 
 @dataclass(frozen=True)
@@ -27,10 +31,11 @@ class AliasView:
 
 
 class SchoolAliasSync:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, drive_roots=()):
         self.path = path
         self.state_path = path.with_name("school-alias-sync.json")
         self.lock = RLock()
+        self.drive_roots = drive_roots
 
     def read_state(self):
         try:
@@ -111,6 +116,12 @@ class SchoolAliasSync:
             current = self.read_state()
             if not folder.is_dir():
                 raise OSError("Общая папка недоступна.")
+            shared = folder / JOURNAL_FOLDER
+            shared.mkdir(exist_ok=True)
+            if folder.name.casefold() == TEAM_FOLDER_NAME.casefold():
+                marker = shared / TEAM_MARKER
+                if not marker.exists():
+                    self.write_json(marker, {"folder": TEAM_FOLDER_LINK})
             if current is not None:
                 if Path(current["folder"]) != folder:
                     current["folder"] = str(folder)
@@ -118,49 +129,86 @@ class SchoolAliasSync:
                     self.write_json(self.state_path, current)
                 return self.exchange(current)
             aliases, names = load_school_aliases(self.path)
-            state = {"folder": str(folder), "batches": {}, "pending": []}
-            self.add_batch(state, ((normalize(key), names.get(key, key), alias) for key, alias in aliases.items()))
+            batches = self.read_shared(shared, {})
+            state = {"folder": str(folder), "batches": batches, "pending": []}
+            current_codes = self.current_entries(batches)
+            # Keep disagreements as separate revisions. Identical values already in
+            # the team folder don't need another bootstrap file from this computer.
+            self.add_batch(state, (
+                (normalize(key), names.get(key, key), alias) for key, alias in aliases.items()
+                if not any(normalize(alias) == normalize(other)
+                           for _, other in current_codes.get(normalize(key), {}).values())
+            ), based_on={})
             self.write_json(self.state_path, state)
             return self.exchange(state)
 
     @staticmethod
     def add_batch(state, updates, based_on=None):
-        entries = (SchoolAliasSync.current_entries(state["batches"])
-                   if based_on is None else based_on)
-        rows = [[key, name if normalize(name) == key else key, alias, list(entries.get(key, ()))]
-                for key, name, alias in updates if key and normalize(key) == key]
+        current = SchoolAliasSync.current_entries(state["batches"])
+        entries = current if based_on is None else based_on
+        rows = []
+        for key, name, alias in updates:
+            if not key or normalize(key) != key:
+                continue
+            active = current.get(key, {})
+            values = {normalize(value) if value is not None else None for _, value in active.values()}
+            if values == {normalize(alias) if alias is not None else None} or (not values and alias is None):
+                continue
+            rows.append([key, name if normalize(name) == key else key, alias, list(entries.get(key, ()))])
         if rows:
             batch = uuid4().hex
             state["batches"][batch] = rows
             state["pending"].append(batch)
 
+    def read_shared(self, shared, known):
+        batches = known.copy()
+        for item in shared.iterdir():
+            match = BATCH_NAME.fullmatch(item.name)
+            if match and (batch := match[1]) not in batches:
+                batches[batch] = self.read_batch(item)
+        return batches
+
     def exchange(self, state):
-        shared = Path(state["folder"]) / "Oplati-School-Aliases"
+        shared = Path(state["folder"]) / JOURNAL_FOLDER
         offline = False
+        batches_before = state["batches"]
+        pending_before = bool(state["pending"])
         try:
             if not shared.parent.is_dir():
                 raise OSError("Общая папка недоступна.")
             shared.mkdir(exist_ok=True)
-            check = state["batches"].copy()
-            for item in shared.iterdir():
-                match = BATCH_NAME.fullmatch(item.name)
-                if match and (batch := match[1]) not in check:
-                    check[batch] = self.read_batch(item)
-            state["batches"] = check
+            state["batches"] = self.read_shared(shared, batches_before)
             for batch in state["pending"]:
                 path = shared / f"change-{batch}.json"
                 if not path.exists():
-                    self.write_json(path, check[batch])
+                    self.write_json(path, state["batches"][batch])
             state["pending"].clear()
         except (OSError, ValueError):
             offline = True
-        self.write_json(self.state_path, state)
+        if state["batches"] != batches_before or (pending_before and not state["pending"]):
+            self.write_json(self.state_path, state)
         return self.save_view(state, offline=offline)
+
+    def find_team_folder(self):
+        roots = self.drive_roots() if callable(self.drive_roots) else self.drive_roots
+        matches = set()
+        for root in roots:
+            for folder in (Path(root), Path(root) / TEAM_FOLDER_NAME):
+                marker = folder / JOURNAL_FOLDER / TEAM_MARKER
+                try:
+                    if json.loads(marker.read_text(encoding="utf-8")) == {"folder": TEAM_FOLDER_LINK}:
+                        matches.add(folder)
+                except (OSError, ValueError):
+                    continue
+        return next(iter(matches)) if len(matches) == 1 else None
 
     def refresh(self):
         with self.lock:
             state = self.read_state()
-            return self.exchange(state) if state is not None else self.render(None)
+            if state is not None:
+                return self.exchange(state)
+            folder = self.find_team_folder()
+            return self.connect(folder) if folder is not None else self.render(None)
 
     def update(self, updates, *, based_on=None):
         with self.lock:
@@ -178,6 +226,8 @@ class SchoolAliasSync:
                 return AliasView(aliases, names, {})
             # Parents are the operations already visible to this editor. An edit arriving
             # from a second computer during this save remains a conflict to resolve.
+            previous = len(state["batches"])
             self.add_batch(state, updates, based_on)
-            self.write_json(self.state_path, state)
+            if len(state["batches"]) != previous:
+                self.write_json(self.state_path, state)
             return self.exchange(state)
