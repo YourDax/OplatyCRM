@@ -1,36 +1,15 @@
-"""Synchronize school aliases through a shared or cloud-synced Windows folder."""
+"""Keep the local school aliases in sync with the shared cloud journal."""
 from __future__ import annotations
 
 import json
-import re
-import string
-import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
-from alias_cloud_protocol import validate_batch
 from alias_cloud_store import ALIAS_CLOUD_SOURCE, CloudSyncError
-from github_alias_store import GITHUB_SOURCE, GitHubSyncError
 from reconciliation import load_school_aliases, normalize, save_school_aliases
-
-
-BATCH_NAME = re.compile(r"change-([0-9a-f]{32})\.json")
-TEAM_FOLDER_LINK = "https://cloud.mail.ru/public/eMTp/b8SNxJ487"
-TEAM_FOLDER_NAME = "Сокращения школ"
-TEAM_MARKER = "oplati-team.json"
-JOURNAL_FOLDER = "Oplati-School-Aliases"
-
-
-def windows_drive_roots():
-    if sys.platform != "win32":
-        return ()
-    from ctypes import windll
-
-    drives = windll.kernel32.GetLogicalDrives()
-    return tuple(f"{letter}:/" for index, letter in enumerate(string.ascii_uppercase) if drives & (1 << index))
 
 
 @dataclass(frozen=True)
@@ -45,12 +24,10 @@ class AliasView:
 
 
 class SchoolAliasSync:
-    def __init__(self, path: Path, drive_roots=(), *, github=None, cloud=None):
+    def __init__(self, path: Path, *, cloud=None):
         self.path = path
         self.state_path = path.with_name("school-alias-sync.json")
         self.lock = RLock()
-        self.drive_roots = drive_roots
-        self.github = github
         self.cloud = cloud
 
     def read_state(self):
@@ -80,12 +57,6 @@ class SchoolAliasSync:
         return {key: {rev: entry for rev, entry in changes.items() if (key, rev) not in replaced}
                 for key, changes in revisions.items()}
 
-    @staticmethod
-    def read_batch(path):
-        return SchoolAliasSync.validate_batch(json.loads(path.read_text(encoding="utf-8")))
-
-    validate_batch = staticmethod(validate_batch)
-
     def render(self, state, *, offline=False, error=""):
         if state is None:
             aliases, names = load_school_aliases(self.path)
@@ -107,6 +78,8 @@ class SchoolAliasSync:
 
     def save_view(self, state, *, offline=False, error=""):
         view = self.render(state, offline=offline, error=error)
+        if state is None:
+            return view
         names = {key: view.names[key] for key in view.aliases}
         if (view.aliases, names) != load_school_aliases(self.path):
             save_school_aliases(self.path, view.aliases, names)
@@ -114,33 +87,6 @@ class SchoolAliasSync:
 
     def view(self):
         return self.render(self.read_state())
-
-    @staticmethod
-    def validate_github_batches(batches):
-        for batch, rows in batches.items():
-            if not re.fullmatch(r"[a-f0-9]{32}", batch):
-                raise GitHubSyncError("В справочнике GitHub есть неверный идентификатор изменения.")
-            SchoolAliasSync.validate_batch(rows)
-
-    def connect_github(self, token):
-        if not re.fullmatch(r"github_pat_[A-Za-z0-9_]+", token):
-            raise GitHubSyncError("Нужен fine-grained токен GitHub для репозитория сокращений.")
-        with self.lock:
-            _, remote = self.github.read(token, use_cache=False)
-            self.validate_github_batches(remote)
-            current = self.read_state()
-            if current is None:
-                state = {"folder": GITHUB_SOURCE, "batches": remote, "pending": []}
-                self.import_local(state)
-            else:
-                state = current
-                if state["folder"] != GITHUB_SOURCE:
-                    local = state["batches"]
-                    state = {"folder": GITHUB_SOURCE, "batches": {**remote, **local},
-                             "pending": [batch for batch in local if batch not in remote]}
-            self.github.save_token(token)
-            self.write_json(self.state_path, state)
-            return self.exchange(state)
 
     def import_local(self, state):
         aliases, names = load_school_aliases(self.path)
@@ -150,36 +96,6 @@ class SchoolAliasSync:
             if not any(normalize(alias) == normalize(other)
                        for _, other in current_codes.get(normalize(key), {}).values())
         ), based_on={})
-
-    def connect(self, folder):
-        with self.lock:
-            folder = Path(folder).absolute()
-            current = self.read_state()
-            if not folder.is_dir():
-                raise OSError("Общая папка недоступна.")
-            shared = folder / JOURNAL_FOLDER
-            shared.mkdir(exist_ok=True)
-            if folder.name.casefold() == TEAM_FOLDER_NAME.casefold():
-                marker = shared / TEAM_MARKER
-                if not marker.exists():
-                    self.write_json(marker, {"folder": TEAM_FOLDER_LINK})
-            if current is not None:
-                before = current.copy()
-                if Path(current["folder"]) != folder:
-                    current["folder"] = str(folder)
-                    current["pending"] = list(current["batches"])
-                if self.cloud is not None:
-                    current["use_folder"] = True
-                if current != before:
-                    self.write_json(self.state_path, current)
-                return self.exchange(current)
-            batches = self.read_shared(shared, {})
-            state = {"folder": str(folder), "batches": batches, "pending": []}
-            if self.cloud is not None:
-                state["use_folder"] = True
-            self.import_local(state)
-            self.write_json(self.state_path, state)
-            return self.exchange(state)
 
     @staticmethod
     def add_batch(state, updates, based_on=None):
@@ -199,56 +115,23 @@ class SchoolAliasSync:
             state["batches"][batch] = rows
             state["pending"].append(batch)
 
-    def read_shared(self, shared, known):
-        batches = known.copy()
-        for item in shared.iterdir():
-            match = BATCH_NAME.fullmatch(item.name)
-            if match and (batch := match[1]) not in batches:
-                batches[batch] = self.read_batch(item)
-        return batches
-
-    def exchange(self, state):
-        if self.cloud is not None and not state.get("use_folder"):
-            return self.exchange_cloud(state)
-        if state["folder"] == ALIAS_CLOUD_SOURCE:
-            return self.save_view(state, offline=True, error="Общий справочник временно отключён.")
-        if state["folder"] == GITHUB_SOURCE:
-            return self.exchange_github(state)
-        shared = Path(state["folder"]) / JOURNAL_FOLDER
-        offline = False
-        batches_before = state["batches"]
-        pending_before = bool(state["pending"])
-        try:
-            if not shared.parent.is_dir():
-                raise OSError("Общая папка недоступна.")
-            shared.mkdir(exist_ok=True)
-            state["batches"] = self.read_shared(shared, batches_before)
-            for batch in state["pending"]:
-                path = shared / f"change-{batch}.json"
-                if not path.exists():
-                    self.write_json(path, state["batches"][batch])
-            state["pending"].clear()
-        except (OSError, ValueError):
-            offline = True
-        if state["batches"] != batches_before or (pending_before and not state["pending"]):
-            self.write_json(self.state_path, state)
-        return self.save_view(state, offline=offline)
-
     def exchange_cloud(self, state):
-        if state is None:
+        if state is None or state["folder"] != ALIAS_CLOUD_SOURCE:
             try:
                 remote = self.cloud.exchange({})
             except CloudSyncError as error:
-                return self.render(None, offline=True, error=str(error))
-            state = {"folder": ALIAS_CLOUD_SOURCE, "batches": remote.copy(), "pending": []}
-            self.import_local(state)
+                return self.save_view(state, offline=True, error=str(error))
+            local = {} if state is None else state["batches"]
+            if any(batch in remote and rows != remote[batch] for batch, rows in local.items()):
+                return self.save_view(state, offline=True, error="В общем справочнике изменилась сохранённая запись.")
+            migrated = {"folder": ALIAS_CLOUD_SOURCE, "batches": {**remote, **local},
+                        "pending": [batch for batch in local if batch not in remote]}
+            if state is None:
+                self.import_local(migrated)
+            state = migrated
             self.write_json(self.state_path, state)
             if not state["pending"]:
                 return self.save_view(state)
-        elif state["folder"] != ALIAS_CLOUD_SOURCE:
-            state = {"folder": ALIAS_CLOUD_SOURCE, "batches": state["batches"],
-                     "pending": list(state["batches"])}
-            self.write_json(self.state_path, state)
 
         previous = state["batches"]
         pending = {batch: previous[batch] for batch in state["pending"]}
@@ -266,46 +149,10 @@ class SchoolAliasSync:
             self.write_json(self.state_path, state)
         return self.save_view(state)
 
-    def exchange_github(self, state):
-        previous = state["batches"]
-        pending = {batch: previous[batch] for batch in state["pending"]}
-        try:
-            token = self.github.token() if self.github is not None else ""
-            if not token:
-                raise GitHubSyncError("Для синхронизации нужен токен GitHub.")
-            remote = self.github.exchange(token, pending, self.validate_github_batches)
-        except GitHubSyncError as error:
-            return self.save_view(state, offline=True, error=str(error))
-        except ValueError:
-            return self.save_view(state, offline=True, error="Справочник GitHub содержит неверные записи.")
-        state["batches"] = {**previous, **remote}
-        if state["batches"] != previous or pending:
-            state["pending"].clear()
-            self.write_json(self.state_path, state)
-        return self.save_view(state)
-
-    def find_team_folder(self):
-        roots = self.drive_roots() if callable(self.drive_roots) else self.drive_roots
-        matches = set()
-        for root in roots:
-            for folder in (Path(root), Path(root) / TEAM_FOLDER_NAME):
-                marker = folder / JOURNAL_FOLDER / TEAM_MARKER
-                try:
-                    if json.loads(marker.read_text(encoding="utf-8")) == {"folder": TEAM_FOLDER_LINK}:
-                        matches.add(folder)
-                except (OSError, ValueError):
-                    continue
-        return next(iter(matches)) if len(matches) == 1 else None
-
     def refresh(self):
         with self.lock:
             state = self.read_state()
-            if state is not None:
-                return self.exchange(state)
-            if self.cloud is not None:
-                return self.exchange_cloud(None)
-            folder = self.find_team_folder()
-            return self.connect(folder) if folder is not None else self.render(None)
+            return self.exchange_cloud(state) if self.cloud is not None else self.render(state)
 
     def update(self, updates, *, based_on=None):
         with self.lock:
@@ -329,4 +176,4 @@ class SchoolAliasSync:
             self.add_batch(state, updates, based_on)
             if len(state["batches"]) != previous:
                 self.write_json(self.state_path, state)
-            return self.exchange(state)
+            return self.exchange_cloud(state) if self.cloud is not None else self.save_view(state)

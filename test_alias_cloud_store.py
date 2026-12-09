@@ -3,8 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from alias_cloud_store import ALIAS_CLOUD_SOURCE, CloudSyncError
-from github_alias_store import GITHUB_SOURCE
-from reconciliation import save_school_aliases
+from reconciliation import load_school_aliases, save_school_aliases
 from school_alias_sync import SchoolAliasSync
 
 
@@ -59,20 +58,39 @@ class AutomaticAliasSyncTest(unittest.TestCase):
         restarted.refresh()
         self.assertEqual(1, self.store.writes)
 
-    def test_migrates_existing_journal_without_requiring_old_access(self):
-        first = self.profile("first")
-        first.write_json(first.state_path, {"folder": GITHUB_SOURCE, "pending": [],
-                         "batches": {"f" * 32: [["школа а", "Школа А", "А_01", []]]}})
-        self.assertEqual(ALIAS_CLOUD_SOURCE, first.refresh().folder)
-        self.assertEqual({"школа а": "А_01"}, self.profile("second").refresh().aliases)
-        first.refresh()
+    def test_migrates_both_old_journals_without_requiring_old_access(self):
+        batches = {"f" * 32: [["школа а", "Школа А", "А_01", []]]}
+        for index, source in enumerate(("https://github.com/example/schools", "Z:/Общая папка")):
+            profile = self.profile(f"legacy-{index}")
+            profile.write_json(profile.state_path, {"folder": source, "pending": [],
+                               "batches": batches, "use_folder": True})
+            self.assertEqual(ALIAS_CLOUD_SOURCE, profile.refresh().folder)
+            self.assertEqual({"школа а": "А_01"}, profile.refresh().aliases)
         self.assertEqual(1, self.store.writes)
 
-    def test_folder_chosen_in_new_version_is_still_supported(self):
-        profile = self.profile("first")
-        folder = self.root / "folder"
-        folder.mkdir()
-        profile.connect(folder)
-        profile.update([("школа а", "Школа А", "А_01")])
-        self.assertEqual(str(folder), profile.refresh().folder)
-        self.assertEqual(0, self.store.writes)
+    def test_concurrent_edit_keeps_conflict_until_resolved(self):
+        first = self.profile("first")
+        second = self.profile("second")
+        opened_editor = first.refresh()
+        second.refresh()
+        second.update([("школа а", "Школа А", "А_01")])
+        first.refresh()
+        conflict = first.update([("школа а", "Школа А", "А_02")], based_on=opened_editor.revisions)
+        self.assertEqual({"А_01", "А_02"}, set(conflict.conflicts["школа а"]))
+        self.assertNotIn("школа а", second.refresh().aliases)
+        second.update([("школа а", "Школа А", "А_02")])
+        self.assertEqual({"школа а": "А_02"}, first.refresh().aliases)
+        first.update([("школа а", "Школа А", None)])
+        self.assertFalse(second.refresh().aliases)
+        self.assertFalse(second.view().conflicts)
+
+    def test_existing_journal_keeps_edits_when_migration_starts_offline(self):
+        profile = self.profile("legacy")
+        profile.write_json(profile.state_path, {"folder": "Z:/Общая папка", "pending": [],
+                           "batches": {"f" * 32: [["школа а", "Школа А", "А_01", []]]}})
+        self.store.offline = True
+        self.assertTrue(profile.update([("школа а", "Школа А", "А_02")]).offline)
+        self.assertEqual({"школа а": "А_02"}, load_school_aliases(profile.path)[0])
+        self.store.offline = False
+        profile.refresh()
+        self.assertEqual({"школа а": "А_02"}, self.profile("second").refresh().aliases)

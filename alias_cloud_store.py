@@ -1,10 +1,9 @@
 """HTTPS client for automatic school-alias synchronization."""
 
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from alias_cloud_protocol import MAX_JOURNAL_BYTES, decode_journal, encode_journal
-from github_alias_store import NoRedirect
 
 
 ALIAS_CLOUD_SOURCE = "oplati:school-alias-cloud"
@@ -15,6 +14,11 @@ DEFAULT_ALIAS_ENDPOINT = (
 
 class CloudSyncError(OSError):
     pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class CloudAliasStore:
@@ -53,7 +57,7 @@ class CloudAliasStore:
             if status == 304 and data is None and self.cached:
                 return self.cached[1]
             raise CloudSyncError(f"Общий справочник вернул ошибку HTTP {status}.") from None
-        except (URLError, OSError):
+        except OSError:
             raise CloudSyncError("Общий справочник недоступен. Изменения сохранены на компьютере.") from None
         except (ValueError, RecursionError):
             raise CloudSyncError("Общий справочник вернул некорректные данные.") from None

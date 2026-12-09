@@ -25,8 +25,7 @@ from appearance import Appearance, SCHEMES, load_appearance, save_appearance
 from class_progress import ClassProgress
 from crm_browser import BrowserCrm, BrowserError, CrmRefreshCancelled, CrmSnapshot
 from excel_report import save_report
-from alias_cloud_store import ALIAS_CLOUD_SOURCE, DEFAULT_ALIAS_ENDPOINT, CloudAliasStore
-from github_alias_store import GITHUB_SOURCE, TOKEN_URL, GitHubAliasStore
+from alias_cloud_store import DEFAULT_ALIAS_ENDPOINT, CloudAliasStore
 from payment_mode import (
     PaymentMode, load_payment_mode, load_tariffs, save_payment_mode, save_tariffs, validate_tariffs,
 )
@@ -34,7 +33,7 @@ import updater
 from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import FESTIVE_COLORS, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner
 from qt_editing import QtEditing
-from school_alias_sync import SchoolAliasSync, windows_drive_roots
+from school_alias_sync import SchoolAliasSync
 from reconciliation import (
     SCHOOL_NAMES_KEY, load_mappings, load_school_aliases, mapping_key, normalize, reconcile,
     save_mappings,
@@ -231,10 +230,8 @@ class Preview(QMainWindow, QtEditing):
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         profile = local / ("Oplati" if self.release_build() else "OplatiQtPreview")
         self.crm_dir = local / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
-        roots = windows_drive_roots if self.release_build() else ()
-        cloud = CloudAliasStore(DEFAULT_ALIAS_ENDPOINT) if DEFAULT_ALIAS_ENDPOINT and self.release_build() else None
-        github = GitHubAliasStore(self.crm_dir / "github-alias-token.bin") if sys.platform == "win32" and cloud is None else None
-        self.alias_sync = SchoolAliasSync(self.crm_dir / "school-aliases.json", roots, github=github, cloud=cloud)
+        cloud = CloudAliasStore(DEFAULT_ALIAS_ENDPOINT) if self.release_build() else None
+        self.alias_sync = SchoolAliasSync(self.crm_dir / "school-aliases.json", cloud=cloud)
         browser_profile = self.crm_dir / "browser-profile" if self.release_build() else profile / "browser-profile"
         self.browser = BrowserCrm(browser_profile, startup_status=self.crm_startup_status.emit)
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
@@ -549,9 +546,8 @@ class Preview(QMainWindow, QtEditing):
         self.apply_appearance()
         QApplication.styleHints().colorSchemeChanged.connect(self.system_theme_changed)
         self.refresh()
-        if self.release_build():
+        if cloud is not None:
             self.alias_pool.submit(self.alias_sync.refresh)
-        if self.alias_sync.cloud is not None:
             self.alias_retry_timer = QTimer(self)
             self.alias_retry_timer.timeout.connect(self.refresh_cloud_aliases)
             self.alias_retry_timer.start(180_000)
@@ -1299,11 +1295,6 @@ class Preview(QMainWindow, QtEditing):
         sync_label = QLabel()
         sync_label.setWordWrap(True)
         layout.addWidget(sync_label)
-        if self.alias_sync.github is not None:
-            token_link = QLabel(f'<a href="{TOKEN_URL}">Создать токен для «Оплати» в GitHub</a>')
-            token_link.setOpenExternalLinks(True)
-            layout.addWidget(token_link)
-
         def refresh():
             model.removeRows(0, model.rowCount())
             for key in sorted(shared.aliases.keys() | shared.conflicts.keys()):
@@ -1313,12 +1304,10 @@ class Preview(QMainWindow, QtEditing):
                         item if item is not None else "удалено" for item in shared.conflicts[key]
                     )
                 model.appendRow((self.make_item(shared.names.get(key, key), key), self.make_item(alias)))
-            label = ("Общий справочник школ" if shared.folder == ALIAS_CLOUD_SOURCE
-                     else "Общий справочник · GitHub" if shared.folder == GITHUB_SOURCE
-                     else f"Общая папка · {shared.folder}" if shared.folder
+            label = ("Общий справочник школ" if self.alias_sync.cloud is not None
                      else "Сокращения сохранены на этом компьютере.")
             if shared.offline:
-                label += "\n" + (shared.error or "Общая папка недоступна. Локальные изменения сохранены.")
+                label += "\n" + shared.error
             sync_label.setText(label)
 
         def finish(updated):
@@ -1359,21 +1348,6 @@ class Preview(QMainWindow, QtEditing):
             timer.timeout.connect(poll)
             timer.start(50)
 
-        def choose_folder():
-            path = "" if shared.folder in (GITHUB_SOURCE, ALIAS_CLOUD_SOURCE) else shared.folder
-            folder = QFileDialog.getExistingDirectory(dialog, "Выберите общую папку", path)
-            if folder:
-                run(lambda: self.alias_sync.connect(folder))
-
-        def connect_github():
-            token, ok = QInputDialog.getText(
-                dialog, "Сокращения школ в GitHub",
-                "Токен для oplati-school-aliases с правом Contents: Read and write",
-                QLineEdit.EchoMode.Password,
-            )
-            if ok and token.strip():
-                run(lambda: self.alias_sync.connect_github(token.strip()))
-
         def modify(action):
             selected = view.currentIndex()
             old = selected.siblingAtColumn(0).data(self.entry_role) if selected.isValid() and action != "add" else None
@@ -1407,7 +1381,7 @@ class Preview(QMainWindow, QtEditing):
                 return
             else:
                 updates.append((old, shared.names.get(old, old), None))
-            if shared.folder or self.alias_sync.cloud is not None:
+            if self.alias_sync.cloud is not None:
                 revisions = shared.revisions
                 run(lambda: self.alias_sync.update(updates, based_on=revisions))
             else:
@@ -1420,15 +1394,13 @@ class Preview(QMainWindow, QtEditing):
         buttons = []
         for title, action in (("Добавить", "add"), ("Изменить", "edit"), ("Удалить", "remove")):
             buttons.append(self.button(title, lambda _checked=False, key=action: modify(key)))
-        sync_button = self.button("Синхронизировать", lambda: run(self.alias_sync.refresh))
-        buttons.extend((self.button("Общая папка…", choose_folder), sync_button))
-        if self.alias_sync.github is not None:
-            buttons.append(self.button("Подключить GitHub…", connect_github))
+        if self.alias_sync.cloud is not None:
+            buttons.append(self.button("Синхронизировать", lambda: run(self.alias_sync.refresh)))
         for button in buttons:
             controls.addWidget(button)
         layout.addLayout(controls)
         refresh()
-        if shared.folder or self.release_build():
+        if self.alias_sync.cloud is not None:
             run(self.alias_sync.refresh)
         dialog.exec()
 
@@ -1443,7 +1415,7 @@ class Preview(QMainWindow, QtEditing):
             return
         updates = [(key, self.quick_alias_school, alias or None)]
         shared = self.alias_sync.view()
-        if shared.folder or self.alias_sync.cloud is not None:
+        if self.alias_sync.cloud is not None:
             self.quick_alias_save.setEnabled(False)
             self.quick_alias_status.setText("Сохраняем…")
             future = self.alias_pool.submit(self.alias_sync.update, updates, based_on=shared.revisions)
