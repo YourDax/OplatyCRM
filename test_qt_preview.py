@@ -23,6 +23,7 @@ from excel_report import AMBER, create_workbook
 import test_payments
 import updater
 from reconciliation import load_mappings, load_school_aliases, mapping_key
+from test_alias_cloud_store import SharedJournal
 from test_payments import payment_row
 
 
@@ -528,6 +529,46 @@ class QtMigrationTests(unittest.TestCase):
         window.quick_alias_save.click()
         self.assertNotIn("школа 1002", load_school_aliases(path)[0])
         self.assertEqual(window.quick_alias_status.text(), "Сокращение удалено")
+
+    def test_alias_conflict_opens_dialog_and_applies_explicit_choice(self):
+        window = self.window
+        key = "школа 1002"
+        window.alias_sync.update([(key, "Школа 1002", "LOCAL")])
+        cloud = SharedJournal()
+        cloud.batches["a" * 32] = [[key, "Школа 1002", "CLOUD", []]]
+        window.alias_sync.cloud = cloud
+        shared = window.alias_sync.refresh()
+        self.assertEqual("LOCAL", shared.aliases[key])
+        timer = QTimer()
+        clicked = []
+
+        def choose_when_ready():
+            dialog = window.alias_dialog
+            if dialog is None:
+                return
+            choose = next(button for button in dialog.findChildren(QPushButton) if button.text() == "Выбрать код")
+            if choose.isEnabled() and not clicked:
+                clicked.append(True)
+                choose.click()
+            elif clicked and choose.isEnabled():
+                dialog.accept()
+
+        timer.timeout.connect(choose_when_ready)
+        deadline = QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(lambda: window.alias_dialog and window.alias_dialog.reject())
+        timer.start(20)
+        deadline.start(4000)
+        try:
+            with patch("qt_preview.QInputDialog.getItem", return_value=("Облачное · CLOUD", True)) as select:
+                window.show_alias_conflicts(shared)
+            self.assertEqual(["Локальное · LOCAL", "Облачное · CLOUD"], select.call_args.args[3])
+        finally:
+            deadline.stop()
+            timer.stop()
+        self.assertTrue(clicked)
+        self.assertEqual({key: "CLOUD"}, load_school_aliases(window.alias_sync.path)[0])
+        self.assertFalse(window.alias_sync.view().conflicts)
 
     def test_custom_tariffs_apply_to_import_hints_and_export(self):
         window = self.window

@@ -58,13 +58,16 @@ class SchoolAliasSync:
                 for key, changes in revisions.items()}
 
     def render(self, state, *, offline=False, error=""):
+        aliases, names = self.local_entries()
         if state is None:
-            aliases, names = load_school_aliases(self.path)
             return AliasView(aliases, names, {}, offline=offline, error=error)
-        aliases, names, conflicts = {}, {}, {}
+        conflicts = {}
         current = self.current_entries(state["batches"])
         for key, entries in current.items():
             options = {}
+            local = aliases.get(key)
+            if local is not None:
+                options[normalize(local)] = names[key], local
             for name, alias in sorted(entries.values(), key=lambda entry: (entry[0], entry[1] or "")):
                 options.setdefault(normalize(alias) if alias else None, (name, alias))
             if options:
@@ -75,6 +78,11 @@ class SchoolAliasSync:
                 aliases[key] = alias
         return AliasView(aliases, names, conflicts, state["folder"], offline,
                          {key: tuple(entries) for key, entries in current.items()}, error)
+
+    def local_entries(self):
+        stored, names = load_school_aliases(self.path)
+        return ({normalize(key): code for key, code in stored.items()},
+                {normalize(key): names.get(key, key) for key in stored})
 
     def save_view(self, state, *, offline=False, error=""):
         view = self.render(state, offline=offline, error=error)
@@ -89,12 +97,11 @@ class SchoolAliasSync:
         return self.render(self.read_state())
 
     def import_local(self, state):
-        aliases, names = load_school_aliases(self.path)
+        aliases, names = self.local_entries()
         current_codes = self.current_entries(state["batches"])
         self.add_batch(state, (
-            (normalize(key), names.get(key, key), alias) for key, alias in aliases.items()
-            if not any(normalize(alias) == normalize(other)
-                       for _, other in current_codes.get(normalize(key), {}).values())
+            (key, names[key], alias) for key, alias in aliases.items()
+            if not current_codes.get(key)
         ), based_on={})
 
     @staticmethod
@@ -157,16 +164,19 @@ class SchoolAliasSync:
     def update(self, updates, *, based_on=None):
         with self.lock:
             state = self.read_state()
-            if state is None:
-                aliases, names = load_school_aliases(self.path)
-                for key, name, alias in updates:
-                    if alias is None:
-                        aliases.pop(key, None)
-                        names.pop(key, None)
-                    else:
-                        aliases[key] = alias
-                        names[key] = name
+            aliases, names = self.local_entries()
+            updates = [(key, name if normalize(name) == key else key, alias)
+                       for key, name, alias in updates if key and normalize(key) == key]
+            for key, name, alias in updates:
+                if alias is None:
+                    aliases.pop(key, None)
+                    names.pop(key, None)
+                else:
+                    aliases[key] = alias
+                    names[key] = name
+            if (aliases, names) != load_school_aliases(self.path):
                 save_school_aliases(self.path, aliases, names)
+            if state is None:
                 if self.cloud is not None:
                     return self.exchange_cloud(None)
                 return AliasView(aliases, names, {})

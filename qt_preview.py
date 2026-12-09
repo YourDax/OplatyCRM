@@ -210,6 +210,7 @@ class Preview(QMainWindow, QtEditing):
     crm_action_finished = Signal(object)
     crm_startup_status = Signal(str)
     quick_alias_saved = Signal(object)
+    alias_refresh_finished = Signal(object)
     update_notice = Signal(str)
     entry_role = Qt.ItemDataRole.UserRole + 1
 
@@ -224,6 +225,8 @@ class Preview(QMainWindow, QtEditing):
         self.browser_connected = False
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.alias_pool = ThreadPoolExecutor(max_workers=1)
+        self.alias_dialog = None
+        self.shown_alias_conflicts = set()
         self.imported.connect(self.finish_import, Qt.ConnectionType.QueuedConnection)
         self.update_notice.connect(self.show_update_notice, Qt.ConnectionType.QueuedConnection)
 
@@ -246,6 +249,7 @@ class Preview(QMainWindow, QtEditing):
         self.crm_action_finished.connect(self.finish_crm_action, Qt.ConnectionType.QueuedConnection)
         self.crm_startup_status.connect(self.show_crm_startup_status, Qt.ConnectionType.QueuedConnection)
         self.quick_alias_saved.connect(self.finish_quick_alias, Qt.ConnectionType.QueuedConnection)
+        self.alias_refresh_finished.connect(self.finish_alias_refresh, Qt.ConnectionType.QueuedConnection)
         self.snapshot = self.reconciliation_snapshot = None
         self.crm_excluded = frozenset()
         self.comparison = None
@@ -359,7 +363,7 @@ class Preview(QMainWindow, QtEditing):
         crm_controls.setContentsMargins(0, 0, 0, 0)
         crm_controls.addWidget(self.crm_button)
         crm_controls.addWidget(self.cancel_crm_button)
-        self.alias_button = self.button("Сокращения школ…", self.edit_aliases)
+        self.alias_button = self.button("Сокращения школ…", lambda: self.edit_aliases())
         self.compare_button = self.button("Сверка с должниками", self.show_comparison)
 
         self.metrics = QWidget()
@@ -546,15 +550,33 @@ class Preview(QMainWindow, QtEditing):
         self.apply_appearance()
         QApplication.styleHints().colorSchemeChanged.connect(self.system_theme_changed)
         self.refresh()
+        self.alias_retry_timer = QTimer(self)
         if cloud is not None:
-            self.alias_pool.submit(self.alias_sync.refresh)
-            self.alias_retry_timer = QTimer(self)
+            self.refresh_cloud_aliases()
             self.alias_retry_timer.timeout.connect(self.refresh_cloud_aliases)
             self.alias_retry_timer.start(180_000)
 
     def refresh_cloud_aliases(self):
         if self.crm_refresh is None:
-            self.alias_pool.submit(self.alias_sync.refresh)
+            future = self.alias_pool.submit(self.alias_sync.refresh)
+            future.add_done_callback(self.alias_refresh_finished.emit)
+
+    def finish_alias_refresh(self, future):
+        if future.cancelled():
+            return
+        try:
+            shared = future.result()
+        except (OSError, ValueError):
+            return
+        self.show_alias_conflicts(shared)
+
+    def show_alias_conflicts(self, shared):
+        conflicts = {(key, options) for key, options in shared.conflicts.items()}
+        self.shown_alias_conflicts.intersection_update(conflicts)
+        if not (conflicts - self.shown_alias_conflicts) or self.alias_dialog is not None:
+            return
+        if QApplication.activeModalWidget() is None:
+            self.edit_aliases(shared)
 
     @staticmethod
     def release_build():
@@ -1073,6 +1095,7 @@ class Preview(QMainWindow, QtEditing):
         scope, cancel, mappings, excluded, future = result
         self.crm_refresh = self.crm_refresh_scope = None
         self.crm_button.setText("Обновить amoCRM")
+        shared = None
         try:
             snapshot, shared = future.result()
         except CrmRefreshCancelled:
@@ -1113,6 +1136,8 @@ class Preview(QMainWindow, QtEditing):
                 self.select_group(self.schools.currentIndex(), QModelIndex())
         self.set_crm_status(message)
         self.update_actions()
+        if shared is not None:
+            self.show_alias_conflicts(shared)
 
     @staticmethod
     def crm_error(error):
@@ -1279,9 +1304,12 @@ class Preview(QMainWindow, QtEditing):
         layout.addWidget(self.button("Закрыть", dialog.accept))
         dialog.exec()
 
-    def edit_aliases(self):
-        shared = self.alias_sync.view()
+    def edit_aliases(self, shared=None):
+        if self.alias_dialog is not None:
+            return
+        shared = shared if shared is not None else self.alias_sync.view()
         dialog = QDialog(self)
+        self.alias_dialog = dialog
         dialog.setWindowTitle("Сокращения школ")
         layout = QVBoxLayout(dialog)
         view = QTreeView()
@@ -1295,17 +1323,21 @@ class Preview(QMainWindow, QtEditing):
         sync_label = QLabel()
         sync_label.setWordWrap(True)
         layout.addWidget(sync_label)
+
         def refresh():
+            self.shown_alias_conflicts.update(shared.conflicts.items())
             model.removeRows(0, model.rowCount())
             for key in sorted(shared.aliases.keys() | shared.conflicts.keys()):
                 alias = shared.aliases.get(key, "")
                 if key in shared.conflicts:
-                    alias = "Выберите код · " + " / ".join(
-                        item if item is not None else "удалено" for item in shared.conflicts[key]
-                    )
+                    alias = f"{alias} · требуется выбор" if alias else "Требуется выбор кода"
                 model.appendRow((self.make_item(shared.names.get(key, key), key), self.make_item(alias)))
+                if key in shared.conflicts and not view.currentIndex().isValid():
+                    view.setCurrentIndex(model.index(model.rowCount() - 1, 0))
             label = ("Общий справочник школ" if self.alias_sync.cloud is not None
                      else "Сокращения сохранены на этом компьютере.")
+            if shared.conflicts:
+                label += "\nВыберите школу с расхождением и нажмите «Выбрать код». До выбора действует локальное сокращение."
             if shared.offline:
                 label += "\n" + shared.error
             sync_label.setText(label)
@@ -1348,10 +1380,33 @@ class Preview(QMainWindow, QtEditing):
             timer.timeout.connect(poll)
             timer.start(50)
 
+        def save(updates):
+            if self.alias_sync.cloud is not None:
+                revisions = shared.revisions
+                run(lambda: self.alias_sync.update(updates, based_on=revisions))
+            else:
+                try:
+                    finish(self.alias_sync.update(updates))
+                except OSError as error:
+                    QMessageBox.warning(dialog, "Сокращения школ", str(error))
+
         def modify(action):
             selected = view.currentIndex()
             old = selected.siblingAtColumn(0).data(self.entry_role) if selected.isValid() and action != "add" else None
             if action != "add" and not old:
+                return
+            if action == "choose" or (action == "edit" and old in shared.conflicts):
+                if old not in shared.conflicts:
+                    return
+                local = shared.aliases.get(old)
+                options = shared.conflicts[old]
+                school = shared.names.get(old, old)
+                labels = [("Локальное · " + code if code == local and local is not None
+                           else "В облаке удалено" if code is None
+                           else "Облачное · " + code) for code in options]
+                chosen, ok = QInputDialog.getItem(dialog, "Выбор сокращения", school, labels, 0, False)
+                if ok:
+                    save([(old, school, options[labels.index(chosen)])])
                 return
             updates = []
             if action != "remove":
@@ -1360,11 +1415,6 @@ class Preview(QMainWindow, QtEditing):
                 if not ok:
                     return
                 current = shared.aliases.get(old, "")
-                if old in shared.conflicts:
-                    choices = [value for value in shared.conflicts[old] if value is not None]
-                    current, ok = QInputDialog.getItem(dialog, "Сокращения школ", "Выберите код", choices, editable=True)
-                    if not ok:
-                        return
                 alias, ok = QInputDialog.getText(dialog, "Сокращения школ", "Сокращение в amoCRM",
                                                   text=current)
                 if not ok:
@@ -1381,20 +1431,14 @@ class Preview(QMainWindow, QtEditing):
                 return
             else:
                 updates.append((old, shared.names.get(old, old), None))
-            if self.alias_sync.cloud is not None:
-                revisions = shared.revisions
-                run(lambda: self.alias_sync.update(updates, based_on=revisions))
-            else:
-                try:
-                    finish(self.alias_sync.update(updates))
-                except OSError as error:
-                    QMessageBox.warning(dialog, "Сокращения школ", str(error))
+            save(updates)
 
         controls = QHBoxLayout()
         buttons = []
         for title, action in (("Добавить", "add"), ("Изменить", "edit"), ("Удалить", "remove")):
             buttons.append(self.button(title, lambda _checked=False, key=action: modify(key)))
         if self.alias_sync.cloud is not None:
+            buttons.append(self.button("Выбрать код", lambda: modify("choose")))
             buttons.append(self.button("Синхронизировать", lambda: run(self.alias_sync.refresh)))
         for button in buttons:
             controls.addWidget(button)
@@ -1402,7 +1446,11 @@ class Preview(QMainWindow, QtEditing):
         refresh()
         if self.alias_sync.cloud is not None:
             run(self.alias_sync.refresh)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            self.alias_dialog = None
+            dialog.deleteLater()
 
     def save_quick_alias(self):
         if not self.quick_alias_school or not self.quick_alias_save.isEnabled():
@@ -1442,6 +1490,7 @@ class Preview(QMainWindow, QtEditing):
                 self.quick_alias_status.setText("Выберите код в «Сокращения школ»")
             elif shared.offline:
                 self.quick_alias_status.setText("Сохранено локально")
+        self.show_alias_conflicts(shared)
 
     def accept_quick_alias(self, key, alias):
         self.snapshot = self.reconciliation_snapshot = None
@@ -1542,6 +1591,7 @@ class Preview(QMainWindow, QtEditing):
 
     def shutdown(self):
         self.browser.stop.set()
+        self.alias_retry_timer.stop()
         if self.crm_refresh is not None:
             self.crm_refresh.set()
         with self.deal_request_lock:

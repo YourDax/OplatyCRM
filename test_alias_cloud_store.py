@@ -41,8 +41,8 @@ class AutomaticAliasSyncTest(unittest.TestCase):
         self.assertEqual(ALIAS_CLOUD_SOURCE, first.refresh().folder)
         self.assertEqual(1, self.store.writes)
         second.refresh()
-        for profile in (first, second, self.profile("new-pc")):
-            self.assertEqual({"школа а": "А_01", "школа б": "Б_02"}, profile.refresh().aliases)
+        for profile, local_code in ((first, "А_01"), (second, "а_01"), (self.profile("new-pc"), "А_01")):
+            self.assertEqual({"школа а": local_code, "школа б": "Б_02"}, profile.refresh().aliases)
         self.assertEqual(2, self.store.writes)
 
     def test_offline_edit_survives_restart_and_is_sent_once(self):
@@ -77,12 +77,36 @@ class AutomaticAliasSyncTest(unittest.TestCase):
         first.refresh()
         conflict = first.update([("школа а", "Школа А", "А_02")], based_on=opened_editor.revisions)
         self.assertEqual({"А_01", "А_02"}, set(conflict.conflicts["школа а"]))
-        self.assertNotIn("школа а", second.refresh().aliases)
+        self.assertEqual({"школа а": "А_02"}, conflict.aliases)
+        self.assertEqual({"школа а": "А_01"}, second.refresh().aliases)
         second.update([("школа а", "Школа А", "А_02")])
         self.assertEqual({"школа а": "А_02"}, first.refresh().aliases)
         first.update([("школа а", "Школа А", None)])
-        self.assertFalse(second.refresh().aliases)
+        deleted_remotely = second.refresh()
+        self.assertEqual({"школа а": "А_02"}, deleted_remotely.aliases)
+        self.assertEqual(("А_02", None), deleted_remotely.conflicts["школа а"])
+        second.update([("школа а", "Школа А", None)], based_on=deleted_remotely.revisions)
+        self.assertFalse(second.view().aliases)
         self.assertFalse(second.view().conflicts)
+
+    def test_existing_local_code_wins_until_user_chooses(self):
+        remote = self.profile("remote")
+        remote.update([("школа а", "Школа А", "А_01")])
+        target = self.profile("target")
+        save_school_aliases(target.path, {"школа а": "А_02"}, {})
+        initial = target.refresh()
+        self.assertEqual(("А_02", "А_01"), initial.conflicts["школа а"])
+        self.assertEqual({"школа а": "А_02"}, load_school_aliases(target.path)[0])
+        self.assertEqual(1, self.store.writes)
+
+        restarted = self.profile("target")
+        self.assertEqual(initial.conflicts, restarted.refresh().conflicts)
+        chosen = restarted.update([("школа а", "Школа А", "А_02")], based_on=initial.revisions)
+        self.assertEqual({"школа а": "А_02"}, chosen.aliases)
+        self.assertFalse(chosen.conflicts)
+        self.assertEqual(2, self.store.writes)
+        self.assertEqual({"школа а": "А_01"}, remote.refresh().aliases)
+        self.assertEqual(("А_01", "А_02"), remote.view().conflicts["школа а"])
 
     def test_existing_journal_keeps_edits_when_migration_starts_offline(self):
         profile = self.profile("legacy")
