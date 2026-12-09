@@ -32,9 +32,10 @@ import updater
 from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import FESTIVE_COLORS, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner
 from qt_editing import QtEditing
+from school_alias_sync import SchoolAliasSync
 from reconciliation import (
     SCHOOL_NAMES_KEY, load_mappings, load_school_aliases, mapping_key, normalize, reconcile,
-    save_mappings, save_school_aliases,
+    save_mappings,
 )
 
 
@@ -207,6 +208,7 @@ class Preview(QMainWindow, QtEditing):
     crm_finished = Signal(object)
     crm_action_finished = Signal(object)
     crm_startup_status = Signal(str)
+    quick_alias_saved = Signal(object)
     update_notice = Signal(str)
     entry_role = Qt.ItemDataRole.UserRole + 1
 
@@ -226,6 +228,7 @@ class Preview(QMainWindow, QtEditing):
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         profile = local / ("Oplati" if self.release_build() else "OplatiQtPreview")
         self.crm_dir = local / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
+        self.alias_sync = SchoolAliasSync(self.crm_dir / "school-aliases.json")
         browser_profile = self.crm_dir / "browser-profile" if self.release_build() else profile / "browser-profile"
         self.browser = BrowserCrm(browser_profile, startup_status=self.crm_startup_status.emit)
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
@@ -239,6 +242,7 @@ class Preview(QMainWindow, QtEditing):
         self.crm_finished.connect(self.finish_crm, Qt.ConnectionType.QueuedConnection)
         self.crm_action_finished.connect(self.finish_crm_action, Qt.ConnectionType.QueuedConnection)
         self.crm_startup_status.connect(self.show_crm_startup_status, Qt.ConnectionType.QueuedConnection)
+        self.quick_alias_saved.connect(self.finish_quick_alias, Qt.ConnectionType.QueuedConnection)
         self.snapshot = self.reconciliation_snapshot = None
         self.crm_excluded = frozenset()
         self.comparison = None
@@ -1020,7 +1024,6 @@ class Preview(QMainWindow, QtEditing):
         full_search = manual and self.snapshot is not None
         mode = self.current_mode
         mappings = load_mappings(mode.data_path(self.crm_dir / "crm-mappings.json"))
-        aliases, _ = load_school_aliases(self.crm_dir / "school-aliases.json")
         cache_path = mode.data_path(self.crm_dir / "crm-deal-cache.json")
         cached = load_mappings(cache_path)
         self.set_crm_status("Обновляем карточки amoCRM… Вы можете продолжать сверку.")
@@ -1029,20 +1032,23 @@ class Preview(QMainWindow, QtEditing):
         def load():
             if cancel.is_set():
                 raise CrmRefreshCancelled()
+            shared = self.alias_sync.refresh()
+            if cancel.is_set():
+                raise CrmRefreshCancelled()
             self.browser.open(keep_view=bool(report and report.count), startup_cancel=cancel)
             if report is None or not report.count:
-                return None
+                return None, shared
             self.crm_startup_status.emit("Обновляем карточки amoCRM… Вы можете продолжать сверку.")
             with self.browser.background_search(cancel, self.service_deal_request):
-                snapshot = self.browser.search(report, mappings, aliases, cached_deals=cached, refresh=full_search)
+                snapshot = self.browser.search(report, mappings, shared.aliases, cached_deals=cached, refresh=full_search)
             if cancel.is_set():
                 raise CrmRefreshCancelled()
             snapshot.as_crm()
-            return snapshot
+            return snapshot, shared
 
         future = self.crm_pool.submit(load)
         future.add_done_callback(lambda completed: self.crm_finished.emit((
-            scope, cancel, mappings, aliases, excluded, completed,
+            scope, cancel, mappings, excluded, completed,
         )))
 
     def cancel_crm(self):
@@ -1052,11 +1058,11 @@ class Preview(QMainWindow, QtEditing):
             self.update_actions()
 
     def finish_crm(self, result):
-        scope, cancel, mappings, aliases, excluded, future = result
+        scope, cancel, mappings, excluded, future = result
         self.crm_refresh = self.crm_refresh_scope = None
         self.crm_button.setText("Обновить amoCRM")
         try:
-            snapshot = future.result()
+            snapshot, shared = future.result()
         except CrmRefreshCancelled:
             message = "Обновление amoCRM отменено."
         except Exception as error:
@@ -1065,7 +1071,7 @@ class Preview(QMainWindow, QtEditing):
             self.browser_connected = True
             if (scope != self.crm_scope()
                     or mappings != load_mappings(self.mapping_path())
-                    or aliases != load_school_aliases(self.crm_dir / "school-aliases.json")[0]):
+                    or shared.aliases != load_school_aliases(self.alias_sync.path)[0]):
                 message = "Данные для поиска изменились. Обновите amoCRM."
             elif cancel.is_set():
                 message = "Обновление amoCRM отменено."
@@ -1088,6 +1094,10 @@ class Preview(QMainWindow, QtEditing):
                 self.crm_excluded = excluded
                 self.recompute_crm()
                 message = f"Воронка (ФМ) · карточек: {len(snapshot.cards)} · проверить: {len(snapshot.issues)}"
+                if shared.conflicts:
+                    message += f" · конфликтов сокращений: {len(shared.conflicts)}"
+                if shared.offline:
+                    message += " · общая папка недоступна"
                 self.select_group(self.schools.currentIndex(), QModelIndex())
         self.set_crm_status(message)
         self.update_actions()
@@ -1258,8 +1268,7 @@ class Preview(QMainWindow, QtEditing):
         dialog.exec()
 
     def edit_aliases(self):
-        path = self.crm_dir / "school-aliases.json"
-        aliases, names = load_school_aliases(path)
+        shared = self.alias_sync.view()
         dialog = QDialog(self)
         dialog.setWindowTitle("Сокращения школ")
         layout = QVBoxLayout(dialog)
@@ -1270,88 +1279,171 @@ class Preview(QMainWindow, QtEditing):
         view.setModel(model)
         view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(view)
-        dialog.resize(660, 350)
+        dialog.resize(710, 380)
+        sync_label = QLabel()
+        sync_label.setWordWrap(True)
+        layout.addWidget(sync_label)
 
         def refresh():
             model.removeRows(0, model.rowCount())
-            for key, alias in sorted(aliases.items()):
-                model.appendRow((self.make_item(names.get(key, key), key), self.make_item(alias)))
+            for key in sorted(shared.aliases.keys() | shared.conflicts.keys()):
+                alias = shared.aliases.get(key, "")
+                if key in shared.conflicts:
+                    alias = "Выберите код · " + " / ".join(
+                        item if item is not None else "удалено" for item in shared.conflicts[key]
+                    )
+                model.appendRow((self.make_item(shared.names.get(key, key), key), self.make_item(alias)))
+            label = f"Общая папка · {shared.folder}" if shared.folder else "Сокращения хранятся на этом компьютере."
+            if shared.offline:
+                label += "\nОбщая папка недоступна. Локальные изменения сохранены."
+            sync_label.setText(label)
+            sync_button.setEnabled(bool(shared.folder))
+
+        def finish(updated):
+            nonlocal shared
+            changed = updated.aliases != shared.aliases
+            shared = updated
+            refresh()
+            if changed:
+                self.snapshot = self.reconciliation_snapshot = None
+                self.comparison = None
+                self.saved = None
+                self.open_report_button.setEnabled(False)
+                self.set_crm_status("Сокращения обновлены. Обновите amoCRM.")
+                self.select_group(self.schools.currentIndex(), QModelIndex())
+
+        def run(work):
+            future = self.executor.submit(work)
+            for button in buttons:
+                button.setEnabled(False)
+            sync_label.setText("Проверяем общую папку…")
+            timer = QTimer(self)
+
+            def poll():
+                if not future.done():
+                    return
+                timer.stop()
+                timer.deleteLater()
+                for button in buttons:
+                    button.setEnabled(True)
+                try:
+                    updated = future.result()
+                except (OSError, ValueError) as error:
+                    refresh()
+                    QMessageBox.warning(dialog, "Сокращения школ", str(error))
+                else:
+                    finish(updated)
+
+            timer.timeout.connect(poll)
+            timer.start(50)
+
+        def choose_folder():
+            folder = QFileDialog.getExistingDirectory(dialog, "Выберите общую папку", shared.folder)
+            if folder:
+                run(lambda: self.alias_sync.connect(folder))
 
         def modify(action):
             selected = view.currentIndex()
             old = selected.siblingAtColumn(0).data(self.entry_role) if selected.isValid() and action != "add" else None
             if action != "add" and not old:
                 return
-            updated, labels = aliases.copy(), names.copy()
-            if old:
-                updated.pop(old, None)
-                labels.pop(old, None)
+            updates = []
             if action != "remove":
                 school, ok = QInputDialog.getText(dialog, "Сокращения школ", "Название школы",
-                                                   text=names.get(old, old or ""))
+                                                   text=shared.names.get(old, old or ""))
                 if not ok:
                     return
+                current = shared.aliases.get(old, "")
+                if old in shared.conflicts:
+                    choices = [value for value in shared.conflicts[old] if value is not None]
+                    current, ok = QInputDialog.getItem(dialog, "Сокращения школ", "Выберите код", choices, editable=True)
+                    if not ok:
+                        return
                 alias, ok = QInputDialog.getText(dialog, "Сокращения школ", "Сокращение в amoCRM",
-                                                  text=aliases.get(old, ""))
+                                                  text=current)
                 if not ok:
                     return
                 key = normalize(school)
-                if not key or key == SCHOOL_NAMES_KEY or key in updated or not normalize(alias):
+                existing = shared.aliases.keys() | shared.conflicts.keys()
+                if not key or key == SCHOOL_NAMES_KEY or (key != old and key in existing) or not normalize(alias):
                     QMessageBox.warning(dialog, "Сокращения школ", "Проверьте название и сокращение. Название должно быть уникальным.")
                     return
-                updated[key], labels[key] = alias.strip(), school.strip()
-            elif QMessageBox.question(dialog, "Сокращения школ", f"Удалить сокращение для «{names.get(old, old)}»?") != QMessageBox.StandardButton.Yes:
+                if old and old != key:
+                    updates.append((old, shared.names.get(old, old), None))
+                updates.append((key, school.strip(), alias.strip()))
+            elif QMessageBox.question(dialog, "Сокращения школ", f"Удалить сокращение для «{shared.names.get(old, old)}»?") != QMessageBox.StandardButton.Yes:
                 return
-            try:
-                save_school_aliases(path, updated, labels)
-            except OSError as error:
-                QMessageBox.warning(dialog, "Сокращения школ", str(error))
-                return
-            aliases.clear()
-            names.clear()
-            aliases.update(updated)
-            names.update(labels)
-            self.snapshot = self.reconciliation_snapshot = None
-            self.comparison = None
-            self.saved = None
-            self.open_report_button.setEnabled(False)
-            self.crm_label.setText("Сокращения сохранены. Обновите amoCRM.")
-            self.select_group(self.schools.currentIndex(), QModelIndex())
-            refresh()
+            else:
+                updates.append((old, shared.names.get(old, old), None))
+            if shared.folder:
+                revisions = shared.revisions
+                run(lambda: self.alias_sync.update(updates, based_on=revisions))
+            else:
+                try:
+                    finish(self.alias_sync.update(updates))
+                except OSError as error:
+                    QMessageBox.warning(dialog, "Сокращения школ", str(error))
 
-        buttons = QHBoxLayout()
+        controls = QHBoxLayout()
+        buttons = []
         for title, action in (("Добавить", "add"), ("Изменить", "edit"), ("Удалить", "remove")):
-            buttons.addWidget(self.button(title, lambda _checked=False, key=action: modify(key)))
-        layout.addLayout(buttons)
+            buttons.append(self.button(title, lambda _checked=False, key=action: modify(key)))
+        sync_button = self.button("Синхронизировать", lambda: run(self.alias_sync.refresh))
+        buttons.extend((self.button("Общая папка…", choose_folder), sync_button))
+        for button in buttons:
+            controls.addWidget(button)
+        layout.addLayout(controls)
         refresh()
+        if shared.folder:
+            run(self.alias_sync.refresh)
         dialog.exec()
 
     def save_quick_alias(self):
-        if not self.quick_alias_school:
+        if not self.quick_alias_school or not self.quick_alias_save.isEnabled():
             return
-        path = self.crm_dir / "school-aliases.json"
-        aliases, names = load_school_aliases(path)
+        aliases, _ = load_school_aliases(self.alias_sync.path)
         key = normalize(self.quick_alias_school)
         alias = self.quick_alias.text().strip()
         if aliases.get(key, "") == alias:
             self.quick_alias_status.setText("✓ Сохранено" if alias else "")
             return
-        if alias:
-            aliases[key] = alias
-            names[key] = self.quick_alias_school
-        else:
-            aliases.pop(key, None)
-            names.pop(key, None)
+        updates = [(key, self.quick_alias_school, alias or None)]
+        shared = self.alias_sync.view()
+        if shared.folder:
+            self.quick_alias_save.setEnabled(False)
+            self.quick_alias_status.setText("Сохраняем…")
+            future = self.executor.submit(self.alias_sync.update, updates, based_on=shared.revisions)
+            future.add_done_callback(lambda completed: self.quick_alias_saved.emit((key, alias, completed)))
+            return
         try:
-            save_school_aliases(path, aliases, names)
+            self.alias_sync.update(updates)
         except OSError as error:
             QMessageBox.warning(self, "Сокращение школы", str(error))
             return
+        self.accept_quick_alias(key, alias)
+
+    def finish_quick_alias(self, result):
+        key, alias, future = result
+        self.quick_alias_save.setEnabled(True)
+        try:
+            shared = future.result()
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Сокращение школы", str(error))
+            return
+        self.accept_quick_alias(key, alias)
+        if normalize(self.quick_alias_school) == key:
+            if key in shared.conflicts:
+                self.quick_alias_status.setText("Выберите код в «Сокращения школ»")
+            elif shared.offline:
+                self.quick_alias_status.setText("Сохранено локально")
+
+    def accept_quick_alias(self, key, alias):
         self.snapshot = self.reconciliation_snapshot = None
         self.comparison = None
         self.saved = None
         self.open_report_button.setEnabled(False)
-        self.quick_alias_status.setText("✓ Сохранено" if alias else "Сокращение удалено")
+        if normalize(self.quick_alias_school) == key:
+            self.quick_alias_status.setText("✓ Сохранено" if alias else "Сокращение удалено")
         self.crm_label.setText("Сокращение сохранено. Обновите amoCRM.")
         self.update_actions()
 
