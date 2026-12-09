@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
+from github_alias_store import GITHUB_SOURCE, GitHubSyncError
 from reconciliation import load_school_aliases, normalize, save_school_aliases
 
 
@@ -39,14 +40,16 @@ class AliasView:
     folder: str = ""
     offline: bool = False
     revisions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    error: str = ""
 
 
 class SchoolAliasSync:
-    def __init__(self, path: Path, drive_roots=()):
+    def __init__(self, path: Path, drive_roots=(), *, github=None):
         self.path = path
         self.state_path = path.with_name("school-alias-sync.json")
         self.lock = RLock()
         self.drive_roots = drive_roots
+        self.github = github
 
     def read_state(self):
         try:
@@ -77,7 +80,10 @@ class SchoolAliasSync:
 
     @staticmethod
     def read_batch(path):
-        changes = json.loads(path.read_text(encoding="utf-8"))
+        return SchoolAliasSync.validate_batch(json.loads(path.read_text(encoding="utf-8")))
+
+    @staticmethod
+    def validate_batch(changes):
         if not isinstance(changes, list):
             raise ValueError("Неверный формат общего списка сокращений.")
         for row in changes:
@@ -92,7 +98,7 @@ class SchoolAliasSync:
                 raise ValueError("Неверные данные в общем списке сокращений.")
         return changes
 
-    def render(self, state, *, offline=False):
+    def render(self, state, *, offline=False, error=""):
         if state is None:
             aliases, names = load_school_aliases(self.path)
             return AliasView(aliases, names, {})
@@ -109,10 +115,10 @@ class SchoolAliasSync:
             elif options and (alias := next(iter(options.values()))[1]) is not None:
                 aliases[key] = alias
         return AliasView(aliases, names, conflicts, state["folder"], offline,
-                         {key: tuple(entries) for key, entries in current.items()})
+                         {key: tuple(entries) for key, entries in current.items()}, error)
 
-    def save_view(self, state, *, offline=False):
-        view = self.render(state, offline=offline)
+    def save_view(self, state, *, offline=False, error=""):
+        view = self.render(state, offline=offline, error=error)
         names = {key: view.names[key] for key in view.aliases}
         if (view.aliases, names) != load_school_aliases(self.path):
             save_school_aliases(self.path, view.aliases, names)
@@ -120,6 +126,42 @@ class SchoolAliasSync:
 
     def view(self):
         return self.render(self.read_state())
+
+    @staticmethod
+    def validate_github_batches(batches):
+        for batch, rows in batches.items():
+            if not re.fullmatch(r"[a-f0-9]{32}", batch):
+                raise GitHubSyncError("В справочнике GitHub есть неверный идентификатор изменения.")
+            SchoolAliasSync.validate_batch(rows)
+
+    def connect_github(self, token):
+        if not re.fullmatch(r"github_pat_[A-Za-z0-9_]+", token):
+            raise GitHubSyncError("Нужен fine-grained токен GitHub для репозитория сокращений.")
+        with self.lock:
+            _, remote = self.github.read(token, use_cache=False)
+            self.validate_github_batches(remote)
+            current = self.read_state()
+            if current is None:
+                state = {"folder": GITHUB_SOURCE, "batches": remote, "pending": []}
+                self.import_local(state)
+            else:
+                state = current
+                if state["folder"] != GITHUB_SOURCE:
+                    local = state["batches"]
+                    state = {"folder": GITHUB_SOURCE, "batches": {**remote, **local},
+                             "pending": [batch for batch in local if batch not in remote]}
+            self.github.save_token(token)
+            self.write_json(self.state_path, state)
+            return self.exchange(state)
+
+    def import_local(self, state):
+        aliases, names = load_school_aliases(self.path)
+        current_codes = self.current_entries(state["batches"])
+        self.add_batch(state, (
+            (normalize(key), names.get(key, key), alias) for key, alias in aliases.items()
+            if not any(normalize(alias) == normalize(other)
+                       for _, other in current_codes.get(normalize(key), {}).values())
+        ), based_on={})
 
     def connect(self, folder):
         with self.lock:
@@ -139,17 +181,9 @@ class SchoolAliasSync:
                     current["pending"] = list(current["batches"])
                     self.write_json(self.state_path, current)
                 return self.exchange(current)
-            aliases, names = load_school_aliases(self.path)
             batches = self.read_shared(shared, {})
             state = {"folder": str(folder), "batches": batches, "pending": []}
-            current_codes = self.current_entries(batches)
-            # Keep disagreements as separate revisions. Identical values already in
-            # the team folder don't need another bootstrap file from this computer.
-            self.add_batch(state, (
-                (normalize(key), names.get(key, key), alias) for key, alias in aliases.items()
-                if not any(normalize(alias) == normalize(other)
-                           for _, other in current_codes.get(normalize(key), {}).values())
-            ), based_on={})
+            self.import_local(state)
             self.write_json(self.state_path, state)
             return self.exchange(state)
 
@@ -180,6 +214,8 @@ class SchoolAliasSync:
         return batches
 
     def exchange(self, state):
+        if state["folder"] == GITHUB_SOURCE:
+            return self.exchange_github(state)
         shared = Path(state["folder"]) / JOURNAL_FOLDER
         offline = False
         batches_before = state["batches"]
@@ -199,6 +235,24 @@ class SchoolAliasSync:
         if state["batches"] != batches_before or (pending_before and not state["pending"]):
             self.write_json(self.state_path, state)
         return self.save_view(state, offline=offline)
+
+    def exchange_github(self, state):
+        previous = state["batches"]
+        pending = {batch: previous[batch] for batch in state["pending"]}
+        try:
+            token = self.github.token() if self.github is not None else ""
+            if not token:
+                raise GitHubSyncError("Для синхронизации нужен токен GitHub.")
+            remote = self.github.exchange(token, pending, self.validate_github_batches)
+        except GitHubSyncError as error:
+            return self.save_view(state, offline=True, error=str(error))
+        except ValueError:
+            return self.save_view(state, offline=True, error="Справочник GitHub содержит неверные записи.")
+        state["batches"] = {**previous, **remote}
+        if state["batches"] != previous or pending:
+            state["pending"].clear()
+            self.write_json(self.state_path, state)
+        return self.save_view(state)
 
     def find_team_folder(self):
         roots = self.drive_roots() if callable(self.drive_roots) else self.drive_roots

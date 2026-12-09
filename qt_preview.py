@@ -25,6 +25,7 @@ from appearance import Appearance, SCHEMES, load_appearance, save_appearance
 from class_progress import ClassProgress
 from crm_browser import BrowserCrm, BrowserError, CrmRefreshCancelled, CrmSnapshot
 from excel_report import save_report
+from github_alias_store import GITHUB_SOURCE, TOKEN_URL, GitHubAliasStore
 from payment_mode import (
     PaymentMode, load_payment_mode, load_tariffs, save_payment_mode, save_tariffs, validate_tariffs,
 )
@@ -32,7 +33,7 @@ import updater
 from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import FESTIVE_COLORS, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner
 from qt_editing import QtEditing
-from school_alias_sync import SchoolAliasSync, TEAM_FOLDER_LINK, windows_drive_roots
+from school_alias_sync import SchoolAliasSync, windows_drive_roots
 from reconciliation import (
     SCHOOL_NAMES_KEY, load_mappings, load_school_aliases, mapping_key, normalize, reconcile,
     save_mappings,
@@ -222,6 +223,7 @@ class Preview(QMainWindow, QtEditing):
         self.demo_enabled = not self.release_build()
         self.browser_connected = False
         self.executor = ThreadPoolExecutor(max_workers=1)
+        self.alias_pool = ThreadPoolExecutor(max_workers=1)
         self.imported.connect(self.finish_import, Qt.ConnectionType.QueuedConnection)
         self.update_notice.connect(self.show_update_notice, Qt.ConnectionType.QueuedConnection)
 
@@ -229,7 +231,8 @@ class Preview(QMainWindow, QtEditing):
         profile = local / ("Oplati" if self.release_build() else "OplatiQtPreview")
         self.crm_dir = local / "Oplati" / "amoCRM" / "fmaniaamo.amocrm.ru"
         roots = windows_drive_roots if self.release_build() else ()
-        self.alias_sync = SchoolAliasSync(self.crm_dir / "school-aliases.json", roots)
+        github = GitHubAliasStore(self.crm_dir / "github-alias-token.bin") if sys.platform == "win32" else None
+        self.alias_sync = SchoolAliasSync(self.crm_dir / "school-aliases.json", roots, github=github)
         browser_profile = self.crm_dir / "browser-profile" if self.release_build() else profile / "browser-profile"
         self.browser = BrowserCrm(browser_profile, startup_status=self.crm_startup_status.emit)
         self.crm_pool = ThreadPoolExecutor(max_workers=1)
@@ -544,8 +547,8 @@ class Preview(QMainWindow, QtEditing):
         self.apply_appearance()
         QApplication.styleHints().colorSchemeChanged.connect(self.system_theme_changed)
         self.refresh()
-        if self.release_build() and not self.alias_sync.state_path.exists():
-            self.executor.submit(self.alias_sync.refresh)
+        if self.release_build():
+            self.alias_pool.submit(self.alias_sync.refresh)
 
     @staticmethod
     def release_build():
@@ -1100,7 +1103,7 @@ class Preview(QMainWindow, QtEditing):
                 if shared.conflicts:
                     message += f" · конфликтов сокращений: {len(shared.conflicts)}"
                 if shared.offline:
-                    message += " · общая папка недоступна"
+                    message += " · сокращения из локальной копии"
                 self.select_group(self.schools.currentIndex(), QModelIndex())
         self.set_crm_status(message)
         self.update_actions()
@@ -1286,9 +1289,10 @@ class Preview(QMainWindow, QtEditing):
         sync_label = QLabel()
         sync_label.setWordWrap(True)
         layout.addWidget(sync_label)
-        cloud_link = QLabel(f'<a href="{TEAM_FOLDER_LINK}">Открыть папку «Сокращения школ» в Облаке Mail</a>')
-        cloud_link.setOpenExternalLinks(True)
-        layout.addWidget(cloud_link)
+        if self.alias_sync.github is not None:
+            token_link = QLabel(f'<a href="{TOKEN_URL}">Создать токен для «Оплати» в GitHub</a>')
+            token_link.setOpenExternalLinks(True)
+            layout.addWidget(token_link)
 
         def refresh():
             model.removeRows(0, model.rowCount())
@@ -1299,10 +1303,11 @@ class Preview(QMainWindow, QtEditing):
                         item if item is not None else "удалено" for item in shared.conflicts[key]
                     )
                 model.appendRow((self.make_item(shared.names.get(key, key), key), self.make_item(alias)))
-            label = (f"Общая папка · {shared.folder}" if shared.folder
-                     else "Общая папка появится после подключения в Облаке Mail для Windows.")
+            label = ("Общий справочник · GitHub" if shared.folder == GITHUB_SOURCE
+                     else f"Общая папка · {shared.folder}" if shared.folder
+                     else "Сокращения сохранены на этом компьютере.")
             if shared.offline:
-                label += "\nОбщая папка недоступна. Локальные изменения сохранены."
+                label += "\n" + (shared.error or "Общая папка недоступна. Локальные изменения сохранены.")
             sync_label.setText(label)
 
         def finish(updated):
@@ -1319,7 +1324,7 @@ class Preview(QMainWindow, QtEditing):
                 self.select_group(self.schools.currentIndex(), QModelIndex())
 
         def run(work):
-            future = self.executor.submit(work)
+            future = self.alias_pool.submit(work)
             for button in buttons:
                 button.setEnabled(False)
             sync_label.setText("Проверяем общую папку…")
@@ -1344,9 +1349,19 @@ class Preview(QMainWindow, QtEditing):
             timer.start(50)
 
         def choose_folder():
-            folder = QFileDialog.getExistingDirectory(dialog, "Выберите общую папку", shared.folder)
+            path = "" if shared.folder == GITHUB_SOURCE else shared.folder
+            folder = QFileDialog.getExistingDirectory(dialog, "Выберите общую папку", path)
             if folder:
                 run(lambda: self.alias_sync.connect(folder))
+
+        def connect_github():
+            token, ok = QInputDialog.getText(
+                dialog, "Сокращения школ в GitHub",
+                "Токен для oplati-school-aliases с правом Contents: Read and write",
+                QLineEdit.EchoMode.Password,
+            )
+            if ok and token.strip():
+                run(lambda: self.alias_sync.connect_github(token.strip()))
 
         def modify(action):
             selected = view.currentIndex()
@@ -1396,6 +1411,8 @@ class Preview(QMainWindow, QtEditing):
             buttons.append(self.button(title, lambda _checked=False, key=action: modify(key)))
         sync_button = self.button("Синхронизировать", lambda: run(self.alias_sync.refresh))
         buttons.extend((self.button("Общая папка…", choose_folder), sync_button))
+        if self.alias_sync.github is not None:
+            buttons.append(self.button("Подключить GitHub…", connect_github))
         for button in buttons:
             controls.addWidget(button)
         layout.addLayout(controls)
@@ -1418,7 +1435,7 @@ class Preview(QMainWindow, QtEditing):
         if shared.folder:
             self.quick_alias_save.setEnabled(False)
             self.quick_alias_status.setText("Сохраняем…")
-            future = self.executor.submit(self.alias_sync.update, updates, based_on=shared.revisions)
+            future = self.alias_pool.submit(self.alias_sync.update, updates, based_on=shared.revisions)
             future.add_done_callback(lambda completed: self.quick_alias_saved.emit((key, alias, completed)))
             return
         try:
@@ -1549,6 +1566,7 @@ class Preview(QMainWindow, QtEditing):
         self.crm_pool.submit(self.browser.close)
         self.crm_pool.shutdown(wait=True)
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self.alias_pool.shutdown(wait=True, cancel_futures=True)
 
     def progress(self):
         path = self.own_appearance_path.with_name("class-progress.sqlite3")
