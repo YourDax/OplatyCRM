@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import Error as BrowserError, sync_playwright
 
 from crm_browser import AMO_URL, BrowserCrm, Card, CrmError, CrmHttpError, Note, card_id
-from crm_order import parse_pasted_people, parse_pasted_rosters, roster_blocks
+from crm_order import roster_blocks
 from payment_mode import PaymentMode
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments
 from reconciliation import class_reconciliation, load_mappings, mapping_key, normalize, reconcile, save_mappings
@@ -830,18 +830,6 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(("Иванов Иван", "Сидорова Анна + Сидорова Мария 3Д",
                           "Петров Пётр + учитель 4 класса (дедушка)"), deal.order_people)
         self.assertIn("сохранено строк — 2", deal.order_issue)
-
-    def test_one_paste_separates_order_and_debt(self):
-        order, raw = parse_pasted_rosters(
-            "1б (3 чел)\r\n1.Иванов Иван 2.Петров Пётр\r\n3.Сидоров Антон + сестра\r\n"
-            "Список должников:\r\n• Петров Пётр\r\n2.Сидоров Антон + сестра"
-        )
-        self.assertEqual(("Иванов Иван", "Петров Пётр", "Сидоров Антон + сестра"), order.people)
-        self.assertEqual(("Петров Пётр", "Сидоров Антон + сестра"), parse_pasted_people(raw).people)
-        self.assertFalse(parse_pasted_people(parse_pasted_rosters("Иванов Иван\nДолг: нет")[1]).people)
-        for invalid in ("Иванов Иван", "Иванов Иван\nДолг:", "Долг:\nИванов Иван"):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                parse_pasted_rosters(invalid)
 
     def test_concurrent_edit_refreshes_without_writing(self):
         crm = FixtureCrm([self.target], [Note("20", "Долг:\n1. Иванов Иван", 1)])

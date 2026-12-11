@@ -34,16 +34,17 @@ class NameMatchingTests(unittest.TestCase):
             ("Иванов Иван Петрович", ("Иванов Иван Иванович",), "Иванов Иван Иванович"),
             ("Горшквоа Светлана", ("Горшкова Светлана",), "Горшкова Светлана"),
             ("Gorshkova Svetlana", ("Горшкова Светлана",), "Горшкова Светлана"),
-            ("Сидорова Анна / Петров Илья", ("Сидорова Анна", "Петров Илья"), "Сидорова Анна"),
-            ("Иванова Анна Петрова", ("Иванова Анна", "Петрова"), "Петрова"),
+            ("Сидорова Анна / Петров Илья", ("Сидорова Анна", "Петров Илья"), ""),
+            ("Иванова Анна Петрова", ("Иванова Анна", "Петрова"), ""),
             ("Ивановы", ("Иванова",), "Иванова"),
             ("Орловой Светланы", ("Орлова",), "Орлова"),
         )
-        for payment, roster, candidate in examples:
+        for payment, roster, expected in examples:
             with self.subTest(payment=payment):
                 result = match_names(payment, roster)
                 self.assertNotIn(result.status, CONFIRMED_MATCHES)
-                self.assertIn(candidate, result.suggestions)
+                self.assertEqual(result.person, expected)
+                self.assertTrue(result.reason)
 
     def test_namesakes_from_debt_or_full_order_prevent_automatic_credit(self):
         payment = "Анна Иванова"

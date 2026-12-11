@@ -1,7 +1,6 @@
 import os
 import unittest
 from datetime import date, timedelta
-from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 

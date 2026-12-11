@@ -48,7 +48,6 @@ class NameMatch:
     person: str
     status: str
     reason: str = ""
-    suggestions: tuple[str, ...] = ()
 
 
 def normalize_name(text: str) -> str:
@@ -182,9 +181,8 @@ def match_names(raw: str, people: tuple[str, ...], order_people: tuple[str, ...]
     if not scored:
         return NameMatch("", "Человек отсутствует в списке", "Можно вручную выбрать участника класса")
     top, person, reason = scored[0]
-    suggestions = tuple(name for _, name, _ in scored[:8])
     if multiple_fields:
-        return NameMatch("", "В оплате несколько имён или лишние данные", "Проверьте, кому относится платёж", suggestions)
+        return NameMatch("", "В оплате несколько имён или лишние данные", "Проверьте, кому относится платёж")
     # The complete order may expose namesakes absent from the current debt list.
     tokens = roster_tokens(person)
     same_surname = len(tokens) == 1 and sum(
@@ -198,9 +196,9 @@ def match_names(raw: str, people: tuple[str, ...], order_people: tuple[str, ...]
         score >= 90 and remaining.intersection(roster_tokens(other)) for score, other, _ in scored[1:]
     )
     if tied or same_surname or conflicting_single or extra_candidate:
-        return NameMatch("", "Несколько возможных участников", "Однозначный выбор по ФИО невозможен", suggestions)
+        return NameMatch("", "Несколько возможных участников", "Однозначный выбор по ФИО невозможен")
     if top >= 90:
         status = "Совпали имя и фамилия" if top == 100 else "Однозначная фамилия в списке"
-        return NameMatch(person, status, reason, suggestions)
+        return NameMatch(person, status, reason)
     status = "Совпала одна часть ФИО" if top in (60, 65) else "Похожее ФИО — проверить"
-    return NameMatch(person, status, reason, suggestions)
+    return NameMatch(person, status, reason)

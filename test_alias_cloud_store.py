@@ -38,7 +38,8 @@ class AutomaticAliasSyncTest(unittest.TestCase):
         second = self.profile("second")
         save_school_aliases(first.path, {"школа а": "А_01"}, {})
         save_school_aliases(second.path, {"школа а": "а_01", "школа б": "Б_02"}, {})
-        self.assertEqual(ALIAS_CLOUD_SOURCE, first.refresh().folder)
+        first.refresh()
+        self.assertEqual(ALIAS_CLOUD_SOURCE, first.read_state()["folder"])
         self.assertEqual(1, self.store.writes)
         second.refresh()
         for profile, local_code in ((first, "А_01"), (second, "а_01"), (self.profile("new-pc"), "А_01")):
@@ -64,7 +65,8 @@ class AutomaticAliasSyncTest(unittest.TestCase):
             profile = self.profile(f"legacy-{index}")
             profile.write_json(profile.state_path, {"folder": source, "pending": [],
                                "batches": batches, "use_folder": True})
-            self.assertEqual(ALIAS_CLOUD_SOURCE, profile.refresh().folder)
+            profile.refresh()
+            self.assertEqual(ALIAS_CLOUD_SOURCE, profile.read_state()["folder"])
             self.assertEqual({"школа а": "А_01"}, profile.refresh().aliases)
         self.assertEqual(1, self.store.writes)
 

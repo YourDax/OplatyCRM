@@ -7,19 +7,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from zipfile import BadZipFile
-
-from openpyxl import load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 
 from alias_cloud_protocol import normalize
 from name_matching import NAME_RE, match_names, normalize_name
 from payment_mode import PaymentMode
-from payments import DailyReport, ImportErrorXlsx, Payment, clean
+from payments import DailyReport, Payment, clean
 
 
-NOTE_COLUMNS = tuple(f"примечание {i}" for i in range(1, 6))
-DEAL_COLUMNS = ("id", "название сделки", "теги сделки")
 PREFIX = re.compile(r"^(?:автосделка\s*:\s*)?нг\b\s*", re.I)
 AUTO_PREFIX = re.compile(r"^автосделка\s*:\s*")
 DEAL_BRANCH = re.compile(r"\s*[-–—]\s*(?:сп|до)\s*\d+$", re.I)
@@ -154,7 +148,6 @@ class ReconciliationRow:
     status: str
     detail: str = ""
     candidates: tuple[Deal, ...] = ()
-    name_choices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -280,59 +273,6 @@ def pick_lists(notes: list[str], grade: str) -> tuple[str, tuple[str, ...], str,
             order_issue, order_people_list, order_issue)
 
 
-def read_crm(path: Path) -> CrmFile:
-    try:
-        workbook = load_workbook(path, read_only=True, data_only=True)
-    except (OSError, BadZipFile, InvalidFileException, KeyError, ValueError) as error:
-        raise ImportErrorXlsx("Не удалось открыть выгрузку amoCRM в формате Excel.") from error
-    deals = {}
-    issues = []
-    conflicting = set()
-    found = False
-    try:
-        for sheet in workbook.worksheets:
-            sheet.reset_dimensions()
-            rows = iter(sheet.values)
-            columns = {normalize(value): index for index, value in enumerate(next(rows, ())) if clean(value)}
-            if not all(name in columns for name in DEAL_COLUMNS) or not any(name in columns for name in NOTE_COLUMNS):
-                continue
-            found = True
-            for row in rows:
-                fields = {name: clean(row[index]) for name, index in columns.items()
-                          if index < len(row) and name in DEAL_COLUMNS}
-                title = fields.get("название сделки", "")
-                deal_id = fields.get("id", "")
-                tags = re.split(r"[,;\n]+", str(row[columns["теги сделки"]] or "")) if len(row) > columns["теги сделки"] else []
-                prefix = bool(PREFIX.match(title))
-                tag = any(normalize(value) == "нг" for value in tags)
-                if prefix != tag:
-                    issues.append(DealIssue(deal_id, title, "Указан только префикс НГ" if prefix else "Указан только тег НГ"))
-                if not (prefix and tag):
-                    continue
-                if not deal_id:
-                    issues.append(DealIssue("", title, "В сделке НГ отсутствует ID"))
-                    continue
-                notes = [str(row[columns[name]]).strip() for name in NOTE_COLUMNS
-                         if name in columns and len(row) > columns[name] and clean(row[columns[name]])]
-                code, grade = deal_key(title)
-                source, people, issue, roster, roster_issue = pick_lists(notes, grade)
-                debt_notes = tuple(note for note in notes if DEBT.match(note))
-                deal = Deal(deal_id, title, code, grade, source, people, issue, roster, roster_issue, debt_notes)
-                if deal_id in conflicting:
-                    continue
-                if deal_id in deals and deals[deal_id] != deal:
-                    del deals[deal_id]
-                    conflicting.add(deal_id)
-                    issues.append(DealIssue(deal_id, title, "Строки выгрузки с этим ID сделки расходятся"))
-                    continue
-                deals[deal_id] = deal
-    finally:
-        workbook.close()
-    if not found:
-        raise ImportErrorXlsx("В выгрузке amoCRM нужны колонки ID, Название сделки, Теги сделки и Примечание 1–5.")
-    return CrmFile(tuple(deals.values()), tuple(issues))
-
-
 def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None = None,
               *, require_saved_mapping: bool = False, school_aliases: dict[str, str] | None = None) -> Reconciliation:
     mappings = mappings or {}
@@ -385,7 +325,7 @@ def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> Reconciliat
     if payment.quantity and payment.quantity > 1:
         detail = f"Групповой заказ: {payment.quantity} поз. {detail}".strip()
         status = "Групповой заказ — проверить"
-    return ReconciliationRow(payment, deal, match.person, status, detail, name_choices=match.suggestions)
+    return ReconciliationRow(payment, deal, match.person, status, detail)
 
 
 def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None = None,

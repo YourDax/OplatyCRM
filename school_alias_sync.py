@@ -17,7 +17,6 @@ class AliasView:
     aliases: dict[str, str]
     names: dict[str, str]
     conflicts: dict[str, tuple[str | None, ...]]
-    folder: str = ""
     offline: bool = False
     revisions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     error: str = ""
@@ -76,8 +75,8 @@ class SchoolAliasSync:
                 conflicts[key] = tuple(alias for _, alias in options.values())
             elif options and (alias := next(iter(options.values()))[1]) is not None:
                 aliases[key] = alias
-        return AliasView(aliases, names, conflicts, state["folder"], offline,
-                         {key: tuple(entries) for key, entries in current.items()}, error)
+        return AliasView(aliases, names, conflicts, offline=offline,
+                         revisions={key: tuple(entries) for key, entries in current.items()}, error=error)
 
     def local_entries(self):
         stored, names = load_school_aliases(self.path)

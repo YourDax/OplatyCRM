@@ -1,4 +1,4 @@
-"""Standalone Qt preview of the Oplati payment browser."""
+"""Qt desktop application for Oplati."""
 import os
 import re
 import sqlite3
@@ -23,14 +23,14 @@ from PySide6.QtWidgets import (
 
 from appearance import Appearance, ILLUSTRATED_THEMES, SCHEMES, load_appearance, save_appearance
 from class_progress import ClassProgress
-from crm_browser import BrowserCrm, BrowserError, CrmRefreshCancelled, CrmSnapshot
+from crm_browser import BrowserCrm, BrowserError, CrmRefreshCancelled
 from excel_report import save_report
 from alias_cloud_store import DEFAULT_ALIAS_ENDPOINT, CloudAliasStore
 from payment_mode import (
     PaymentMode, load_payment_mode, load_tariffs, save_payment_mode, save_tariffs, validate_tariffs,
 )
 import updater
-from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
+from payments import ClassPayments, DailyReport, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import (
     FESTIVE_COLORS, THEME_PREVIEW_SIZE, WORKSPACE_THEMES, HolidayHeader, SchoolsTree, StartupSplash, ThemeWorkspace, UploadBanner,
     theme_preview_icon,
@@ -190,23 +190,6 @@ def money(amount):
     return f"{amount:,}".replace(",", " ") + " ₽"
 
 
-def demo_report(day: date, mode: PaymentMode, tariffs=None) -> DailyReport:
-    tariffs = mode.tariffs if tariffs is None else tariffs
-    schools = []
-    for school in range(1, 31):
-        name = f"Школа {school}"
-        classes = []
-        for grade in range(1, 11):
-            rows = tuple(
-                Payment(name, str(grade), "А", f"Ученик {number:02}", tariffs[(number - 1) % len(tariffs)],
-                        1, f"{school:02}{grade:02}{number:02}", day=day)
-                for number in range(1, 26)
-            )
-            classes.append(ClassPayments(f"{grade} А", rows))
-        schools.append(SchoolPayments(name, tuple(classes)))
-    return DailyReport(day, tuple(schools), (), mode, tariffs)
-
-
 class Preview(QMainWindow, QtEditing):
     imported = Signal(object)
     crm_finished = Signal(object)
@@ -219,12 +202,10 @@ class Preview(QMainWindow, QtEditing):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Oplati — прототип Qt")
         self.resize(1290, 755)
         self.setMinimumSize(980, 590)
         self.setAcceptDrops(True)
         self.source = None
-        self.demo_enabled = not self.release_build()
         self.browser_connected = False
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.alias_pool = ThreadPoolExecutor(max_workers=1)
@@ -341,8 +322,6 @@ class Preview(QMainWindow, QtEditing):
         self.body_layout.addWidget(self.toolbar)
         self.toolbar_grid = QGridLayout(self.toolbar)
         self.open_file = self.button("Загрузить Excel…", self.choose_file)
-        self.demo = self.button("Демо", self.show_demo)
-        self.demo.setVisible(not self.release_build())
         self.history = self.button("История…", self.show_history)
         self.file_label = QLabel()
         self.file_label.setObjectName("muted")
@@ -762,7 +741,7 @@ class Preview(QMainWindow, QtEditing):
             self.toolbar_grid.setColumnStretch(column, int(column == 1))
         if compact:
             controls = (self.open_file, self.file_label, self.period_button, self.yesterday,
-                        self.history, self.demo, self.export, self.open_report_button)
+                        self.history, self.export, self.open_report_button)
             for column, widget in enumerate(controls):
                 self.toolbar_grid.addWidget(widget, 0, column)
             self.toolbar_grid.addWidget(self.crm_controls, 1, 0)
@@ -781,7 +760,6 @@ class Preview(QMainWindow, QtEditing):
             self.toolbar_grid.addWidget(self.crm_label, 2, 1, 1, 2)
             self.toolbar_grid.addWidget(self.alias_button, 2, 3)
             self.toolbar_grid.addWidget(self.compare_button, 2, 4)
-            self.toolbar_grid.addWidget(self.demo, 2, 5)
         for layout in self.metric_layouts:
             layout.setDirection(QHBoxLayout.Direction.LeftToRight if compact else QHBoxLayout.Direction.TopToBottom)
             layout.setContentsMargins(12, 4 if compact else 7, 12, 4 if compact else 7)
@@ -1834,11 +1812,6 @@ class Preview(QMainWindow, QtEditing):
         if self.browser_connected and self.crm_button.isEnabled():
             self.connect_crm(manual=False)
 
-    def show_demo(self):
-        self.source = self.source_path = None
-        self.demo_enabled = True
-        self.refresh()
-
     def refresh(self, *, preserve_crm=False):
         selected = self.schools.currentIndex()
         selection = (selected.parent().row(), selected.row()) if preserve_crm and selected.isValid() else None
@@ -1851,10 +1824,7 @@ class Preview(QMainWindow, QtEditing):
         if self.source is not None:
             report = self.source_report(period, mode, self.tariff_settings)
         else:
-            tariffs = self.tariff_settings[mode]
-            report = (demo_report(period.start, mode, tariffs) if self.demo_enabled
-                      else DailyReport(period.start, (), (), mode, tariffs))
-            report = replace(report, end_day=period.end)
+            report = DailyReport(period.start, (), (), mode, self.tariff_settings[mode], end_day=period.end)
         self.payments.tariffs = report.tariffs
         self.payments.date_format = period.payment_date_format
         self.payment_table.setColumnHidden(PaymentsTable.date_column, self.payments.date_format is None)
@@ -1881,9 +1851,8 @@ class Preview(QMainWindow, QtEditing):
                 self.statusBar().clearMessage()
         if self.snapshot is None and self.crm_refresh is None and not self.crm_writing_debt:
             self.set_crm_status("Подключите или обновите amoCRM для сверки с должниками.")
-        self.file_label.setText(self.source_path.name if self.source_path else
-                                "Демонстрационные данные" if self.demo_enabled else "Файл Excel не выбран")
-        has_report = self.source is not None or self.demo_enabled
+        self.file_label.setText(self.source_path.name if self.source_path else "Файл Excel не выбран")
+        has_report = self.source is not None
         self.upload_banner.setVisible(self.source_path is None)
         self.open_file.setVisible(has_report)
         self.file_label.setVisible(has_report)

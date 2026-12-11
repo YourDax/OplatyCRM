@@ -147,21 +147,6 @@ def parse_pasted_people(value, *, grade=None):
     return parse_people(rows)
 
 
-def parse_pasted_rosters(value):
-    lines = task_lines(value)
-    headers = [index for index, line in enumerate(lines) if DEBT_HEADING.match(line)]
-    if len(headers) != 1:
-        raise ValueError("Добавьте одну строку «Долг:» между списком на заказ и списком должников.")
-    index = headers[0]
-    order = parse_pasted_people("\n".join(lines[:index]))
-    if not order.people:
-        raise ValueError("Добавьте участников списка на заказ перед строкой «Долг:».")
-    debt_heading = DEBT_HEADING.match(lines[index])
-    if index == len(lines) - 1 and not lines[index][debt_heading.end():].strip():
-        raise ValueError("Укажите должников после заголовка или напишите «Долг: нет».")
-    return order, "\n".join(lines[index:])
-
-
 def task_roster_blocks(description, result="", grade=""):
     description_lists = roster_blocks(description, grade)
     lines = task_lines(description)

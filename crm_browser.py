@@ -112,8 +112,6 @@ class Card:
         source, people, issue, roster, roster_issue = pick_lists(orders + debts, grade)
         if len(debt_notes) > 1:
             issue = "В карточке несколько примечаний «Долг»"
-        elif debts and not debt_notes:
-            issue = issue.replace("в примечании «Долг»", "«Долг» в сделке")
         if not orders:
             roster_issue = self.source_error or "В сделке не найден список на заказ"
         elif not roster:
@@ -797,13 +795,6 @@ class BrowserCrm:
             raise CrmError("amoCRM не открыла выбранную карточку.")
         self.focus_tab(self.page)
         return self.page
-
-    def open_matching_card(self, id_, mode):
-        if not re.fullmatch(r"[0-9]+", id_):
-            raise CrmError("Некорректный ID сделки.")
-        self.ensure_pipeline()
-        self.matching_lead(id_, mode)
-        return self.open_card(id_, wait_until="commit")
 
     def prepare_debt(self, original, text, *, mode=PaymentMode.NEW_YEAR, tab=None):
         if tab is None:
