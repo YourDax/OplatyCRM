@@ -1,10 +1,10 @@
 from math import cos, sin, tau
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QTreeView, QVBoxLayout
 
-from appearance import HOLIDAY_PATTERNS
+from appearance import HOLIDAY_PATTERNS, ILLUSTRATED_THEMES
 
 
 TREE = (
@@ -22,6 +22,65 @@ FESTIVE_COLORS = {
 }
 
 
+def paint_theme_art(paint, bounds, theme, *, header=False, preview=False):
+    palette = theme.palette
+    paint.save()
+    paint.setRenderHint(QPainter.RenderHint.Antialiasing)
+    paint.setClipRect(bounds, Qt.ClipOperation.IntersectClip)
+    gradient = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
+    gradient.setColorAt(0, QColor(palette.surface))
+    gradient.setColorAt(.5, QColor(palette.surface if header else palette.stripe))
+    wash = QColor(theme.wash)
+    wash.setAlphaF(.17 if header else .65)
+    gradient.setColorAt(1, wash)
+    if not header:
+        paint.fillRect(bounds, QColor(palette.canvas))
+    paint.fillRect(bounds, gradient)
+
+    # Keep the text area of the header and the centre of the upload banner quiet.
+    if preview:
+        positions = ((.73, .5, 31), (.89, .72, 17))
+    elif header:
+        positions = ((.56, .42, 26), (.79, .76, 19), (.96, .24, 23))
+    else:
+        positions = ((.18, .42, 37), (.80, .35, 29), (.89, .73, 21))
+    paint.setOpacity(1 if preview else .14 if header else .40)
+    paint.setPen(QColor(palette.accent))
+    for motif, (x, y, size) in zip(theme.motifs, positions):
+        draw_motif(paint, bounds.left() + bounds.width() * x, bounds.top() + bounds.height() * y, size, motif)
+    paint.restore()
+
+
+def draw_motif(paint, x, y, size, motif):
+    font = QFont("Segoe UI Emoji")
+    font.setPixelSize(size)
+    paint.setFont(font)
+    area = QRectF(x - size, y - size, 2 * size, 2 * size)
+    paint.drawText(area, Qt.AlignmentFlag.AlignCenter, motif)
+
+
+THEME_PREVIEW_SIZE = QSize(120, 58)
+
+
+def theme_preview_icon(theme, scale):
+    width, height = THEME_PREVIEW_SIZE.width(), THEME_PREVIEW_SIZE.height()
+    pixmap = QPixmap(round(width * scale), round(height * scale))
+    pixmap.setDevicePixelRatio(scale)
+    palette = theme.palette
+    pixmap.fill(QColor(palette.canvas))
+    with QPainter(pixmap) as paint:
+        paint_theme_art(paint, QRectF(0, 0, width, height), theme, preview=True)
+        paint.setPen(Qt.PenStyle.NoPen)
+        paint.setBrush(QColor(palette.surface))
+        paint.drawRoundedRect(QRectF(8, 8, 55, 42), 5, 5)
+        paint.setBrush(QColor(palette.accent))
+        paint.drawRoundedRect(QRectF(14, 15, 29, 4), 2, 2)
+        paint.setBrush(QColor(palette.stripe))
+        for y in (24, 34):
+            paint.drawRoundedRect(QRectF(14, y, 42, 7), 2, 2)
+    return QIcon(pixmap)
+
+
 def paint_banner(paint, rect, appearance, *, focused=False, startup=False):
     palette = appearance.palette
     festive = FESTIVE_COLORS.get(appearance.scheme)
@@ -35,6 +94,12 @@ def paint_banner(paint, rect, appearance, *, focused=False, startup=False):
     gradient.setColorAt(1, QColor(festive[0] if festive and dark_banner else
                                  palette.header if startup else palette.stripe))
     paint.fillPath(frame, gradient)
+    theme = ILLUSTRATED_THEMES.get(appearance.scheme)
+    if theme:
+        paint.save()
+        paint.setClipPath(frame)
+        paint_theme_art(paint, bounds, theme, header=startup)
+        paint.restore()
     paint.setPen(QPen(QColor(festive[1] if focused and festive else
                              palette.accent if focused else palette.border), 2 if focused else 1))
     paint.drawPath(frame)
@@ -216,7 +281,14 @@ class HolidayBackground:
 class HolidayHeader(QFrame, HolidayBackground):
     def paintEvent(self, event):
         super().paintEvent(event)
-        self.draw_pattern(self, self.rect(), header=True)
+        if self.appearance is None:
+            return
+        theme = ILLUSTRATED_THEMES.get(self.appearance.scheme)
+        if theme:
+            with QPainter(self) as paint:
+                paint_theme_art(paint, QRectF(self.rect()), theme, header=True)
+        else:
+            self.draw_pattern(self, self.rect(), header=True)
 
 
 class SchoolsTree(QTreeView, HolidayBackground):

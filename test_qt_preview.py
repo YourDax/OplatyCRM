@@ -9,13 +9,13 @@ try:
     from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTimer, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QPalette
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDateEdit, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton, QTreeView
+    from PySide6.QtWidgets import QApplication, QComboBox, QDateEdit, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton, QToolButton, QTreeView
 except ModuleNotFoundError as error:
     if error.name != "PySide6":
         raise
     raise unittest.SkipTest("Qt tests require PySide6-Essentials") from error
 
-from appearance import Appearance, SCHEMES
+from appearance import Appearance, ILLUSTRATED_THEMES, SCHEMES, load_appearance
 from crm_browser import Card, CrmSnapshot, DebtUpdate, Note
 from qt_preview import PaymentsTable, Preview
 from payment_mode import PaymentMode, load_tariffs
@@ -605,6 +605,52 @@ class QtMigrationTests(unittest.TestCase):
         window.switch_mode(PaymentMode.VIGNETTES)
         self.assertEqual(window.report.tariffs, (1910,))
         self.assertEqual([row.order_id for row in window.payments.rows], ["vignette"])
+
+    def test_illustrated_theme_gallery_previews_cancels_and_saves(self):
+        window = self.window
+        previous = window.appearance
+        selected_class = window.schools.currentIndex()
+        self.assertTrue(selected_class.isValid())
+        window_error = []
+
+        def choose_theme(standard_button):
+            dialog = self.app.activeModalWidget()
+            box = dialog.findChild(QDialogButtonBox)
+            try:
+                cards = dialog.findChildren(QToolButton, "themeCard")
+                self.assertEqual([card.text() for card in cards],
+                                 [theme.title for theme in ILLUSTRATED_THEMES.values()])
+                for card, scheme in zip(cards, ILLUSTRATED_THEMES):
+                    self.assertFalse(card.icon().isNull())
+                    card.click()
+                    self.assertTrue(card.isChecked())
+                    self.assertEqual(window.appearance.scheme, scheme)
+                    self.assertEqual(window.theme_picker.currentData(), scheme)
+                    self.assertEqual(window.upload_banner.appearance.scheme, scheme)
+                standard = next(choice for choice in dialog.findChildren(QComboBox)
+                                if choice.accessibleName() == "Стандартные темы")
+                light = standard.findData("light")
+                standard.setCurrentIndex(light)
+                standard.activated.emit(light)
+                self.assertEqual(window.appearance.scheme, "light")
+                self.assertTrue(all(not card.isChecked() for card in cards))
+                cards[1].click()
+                self.assertEqual(window.appearance.scheme, "pick-me")
+            except Exception as error:
+                window_error.append(error)
+            finally:
+                box.button(standard_button).click()
+
+        for button, expected in ((QDialogButtonBox.StandardButton.Cancel, previous),
+                                 (QDialogButtonBox.StandardButton.Save, Appearance(previous.design, "pick-me"))):
+            with self.subTest(button=button):
+                QTimer.singleShot(0, lambda selected=button: choose_theme(selected))
+                window.show_settings()
+                if window_error:
+                    raise window_error.pop()
+                self.assertEqual(window.appearance, expected)
+                self.assertEqual(load_appearance(window.own_appearance_path, default=previous), expected)
+                self.assertEqual(window.schools.currentIndex(), selected_class)
 
     def test_dark_theme_palette_applies_to_dialog_inputs(self):
         for scheme in ("graphite", "new_year_night"):

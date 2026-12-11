@@ -14,14 +14,14 @@ from threading import Event, Lock, Thread
 from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPalette, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
-    QApplication, QBoxLayout, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QApplication, QBoxLayout, QButtonGroup, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHeaderView, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QStyle, QTabWidget, QTableView,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QStyle, QTabWidget, QTableView, QToolButton,
     QPlainTextEdit, QInputDialog, QLineEdit,
     QSizePolicy, QTreeView, QVBoxLayout, QWidget,
 )
 
-from appearance import Appearance, SCHEMES, load_appearance, save_appearance
+from appearance import Appearance, ILLUSTRATED_THEMES, SCHEMES, load_appearance, save_appearance
 from class_progress import ClassProgress
 from crm_browser import BrowserCrm, BrowserError, CrmRefreshCancelled, CrmSnapshot
 from excel_report import save_report
@@ -31,7 +31,10 @@ from payment_mode import (
 )
 import updater
 from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
-from qt_appearance import FESTIVE_COLORS, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner
+from qt_appearance import (
+    FESTIVE_COLORS, THEME_PREVIEW_SIZE, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner,
+    theme_preview_icon,
+)
 from qt_editing import QtEditing
 from school_alias_sync import SchoolAliasSync
 from reconciliation import (
@@ -300,6 +303,8 @@ class Preview(QMainWindow, QtEditing):
         theme_label = QLabel("Тема")
         theme_label.setObjectName("heroSubtitle")
         self.theme_picker = QComboBox()
+        self.theme_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.theme_picker.setMinimumContentsLength(16)
         self.theme_picker.setAccessibleName("Тема оформления")
         for key in ("fir_dark", "fir", "new_year_night", "frost"):
             self.theme_picker.addItem(SCHEMES[key][0], key)
@@ -609,6 +614,9 @@ class Preview(QMainWindow, QtEditing):
         palette = resolved.palette
         modern = self.appearance.modern
         festive = FESTIVE_COLORS.get(self.appearance.scheme)
+        illustrated = ILLUSTRATED_THEMES.get(self.appearance.scheme)
+        if illustrated:
+            festive = (palette.header, palette.accent, illustrated.wash)
         colors = QPalette()
         for role, color in {
             QPalette.ColorRole.Window: palette.canvas,
@@ -678,6 +686,15 @@ class Preview(QMainWindow, QtEditing):
                 background: {palette.stripe}; border: 1px solid {palette.border};
                 border-radius: 5px; padding: 4px 9px; min-height: 22px;
             }}
+            QToolButton#themeCard {{
+                background: {palette.surface}; border: 2px solid {palette.border};
+                border-radius: 7px; padding: 5px;
+            }}
+            QToolButton#themeCard:hover {{ background: {palette.hover}; }}
+            QToolButton#themeCard:checked {{
+                background: {palette.selection}; border-color: {palette.accent}; font-weight: 600;
+            }}
+            QToolButton#themeCard:focus {{ border: 2px dashed {palette.accent}; }}
             QPushButton#primaryAction {{
                 font-weight: 600; min-height: 26px;
             }}
@@ -827,12 +844,40 @@ class Preview(QMainWindow, QtEditing):
         design.addItem("Современный", "modern")
         design.addItem("Классический", "classic")
         design.setCurrentIndex(design.findData(self.appearance.design))
-        schemes = QComboBox()
-        for key, (title, _) in SCHEMES.items():
-            schemes.addItem(title, key)
-        schemes.setCurrentIndex(schemes.findData(self.appearance.scheme))
         layout.addRow("Дизайн", design)
-        layout.addRow("Цветовая схема", schemes)
+        standard = QComboBox()
+        standard.setPlaceholderText("Выбрана тема из каталога")
+        standard.setAccessibleName("Стандартные темы")
+        for key in ("system", "light", "dark"):
+            standard.addItem(SCHEMES[key][0], key)
+        standard.insertSeparator(standard.count())
+        for key, (title, _) in SCHEMES.items():
+            if key not in ILLUSTRATED_THEMES and standard.findData(key) == -1:
+                standard.addItem(title, key)
+        standard.setCurrentIndex(standard.findData(self.appearance.scheme))
+        layout.addRow("Стандартные темы", standard)
+
+        layout.addRow(QLabel("Темы с иллюстрациями"))
+        gallery = QGridLayout()
+        group = QButtonGroup(dialog)
+        cards = {}
+        for index, (key, theme) in enumerate(ILLUSTRATED_THEMES.items()):
+            card = QToolButton()
+            card.setObjectName("themeCard")
+            card.setAccessibleName(theme.title)
+            card.setText(theme.title)
+            card.setIcon(theme_preview_icon(theme, dialog.devicePixelRatioF()))
+            card.setIconSize(THEME_PREVIEW_SIZE)
+            card.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            card.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            card.setCheckable(True)
+            group.addButton(card)
+            cards[key] = card
+            card.setChecked(key == self.appearance.scheme)
+            gallery.addWidget(card, index // 4, index % 4)
+            card.clicked.connect(lambda _checked, scheme=key: preview(scheme))
+        layout.addRow(gallery)
         layout.addRow(self.button("Тарифы НГ и Виньеток…", lambda: self.show_tariffs(dialog)))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
@@ -842,21 +887,25 @@ class Preview(QMainWindow, QtEditing):
         layout.addRow(buttons)
         previous = self.appearance
 
-        def preview(*_):
-            self.appearance = Appearance(design.currentData(), schemes.currentData())
+        def preview(scheme):
+            standard.setCurrentIndex(standard.findData(scheme))
+            if scheme in cards:
+                cards[scheme].setChecked(True)
+            elif group.checkedButton() is not None:
+                group.setExclusive(False)
+                group.checkedButton().setChecked(False)
+                group.setExclusive(True)
+            self.appearance = Appearance(design.currentData(), scheme)
             self.apply_appearance()
 
-        design.currentIndexChanged.connect(preview)
-        schemes.currentIndexChanged.connect(preview)
+        design.currentIndexChanged.connect(lambda: preview(self.appearance.scheme))
+        standard.activated.connect(lambda index: preview(standard.itemData(index)))
         if dialog.exec():
-            selected = Appearance(design.currentData(), schemes.currentData())
             try:
-                save_appearance(self.own_appearance_path, selected)
+                save_appearance(self.own_appearance_path, self.appearance)
             except OSError as error:
                 QMessageBox.warning(self, "Настройки", str(error))
                 self.appearance = previous
-            else:
-                self.appearance = selected
         else:
             self.appearance = previous
         self.apply_appearance()

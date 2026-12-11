@@ -115,6 +115,92 @@ DARK = replace(SCHEMES["graphite"][1], canvas="#18191B", surface="#212225", text
                accent="#6AA2E0", accent_hover="#91BBED", selection="#334863")
 SCHEMES.update({"system": ("Как в системе", LIGHT), "light": ("Светлая", LIGHT), "dark": ("Тёмная", DARK)})
 
+@dataclass(frozen=True)
+class IllustratedTheme:
+    title: str
+    palette: Palette
+    wash: str
+    motifs: tuple[str, str, str]
+
+
+def illustrated_theme(title, motifs, *, base, wash, page, surface, stripe, text,
+                      muted, accent, on_accent, border, selection):
+    palette = replace(
+        base, canvas=page, surface=surface, text=text, title=text, muted=muted,
+        header=surface, header_text=text, header_muted=muted, border=border,
+        stripe=stripe, hover=selection, accent=accent, accent_hover=accent,
+        on_accent=on_accent, selection=selection, group=stripe, disabled=stripe,
+        disabled_text=muted, scroll=border,
+    )
+    return IllustratedTheme(title, palette, wash, motifs)
+
+
+# Colors and motifs from the MeiiijasFinance theme catalog, adapted to Qt color roles.
+ILLUSTRATED_THEMES = {
+    "new-year": illustrated_theme(
+        "Новогодняя", ("🎄", "❄", "🎁"), base=SCHEMES["fir_dark"][1],
+        page="#102721", surface="#17382E", stripe="#21483C", text="#FFF7E6",
+        muted="#C1D6C9", accent="#FFC97A", on_accent="#3D2614", border="#3F6253",
+        wash="#A73747", selection="#285643",
+    ),
+    "pick-me": illustrated_theme(
+        "Пикми", ("🎀", "🫧", "💗"), base=LIGHT,
+        page="#FBE2F1", surface="#FFF8FC", stripe="#F9E3F2", text="#47213B",
+        muted="#79506D", accent="#AB2D71", on_accent="#FFFFFF", border="#DBA8C9",
+        wash="#E6C1FA", selection="#F8CFE9",
+    ),
+    "aurora": illustrated_theme(
+        "Северное сияние", ("🌙", "✨", "🌌"), base=DARK,
+        page="#11182F", surface="#1B2541", stripe="#293653", text="#F2F6FF",
+        muted="#BECBE7", accent="#8AEBCE", on_accent="#112D2B", border="#405274",
+        wash="#427E83", selection="#273F54",
+    ),
+    "ocean": illustrated_theme(
+        "Океан", ("🐚", "🪼", "🫧"), base=LIGHT,
+        page="#D7EFF2", surface="#F4FCFD", stripe="#DDF2F4", text="#163943",
+        muted="#40616B", accent="#146B81", on_accent="#FFFFFF", border="#9BC7D1",
+        wash="#8CCFDF", selection="#BCE7EC",
+    ),
+    "matcha": illustrated_theme(
+        "Матча-сад", ("🍵", "🍃", "🌿"), base=LIGHT,
+        page="#E4EBD0", surface="#F8FAEE", stripe="#E8EEDB", text="#293B26",
+        muted="#526349", accent="#426739", on_accent="#FFFFFF", border="#B7C7A1",
+        wash="#A9C788", selection="#DBE8C6",
+    ),
+    "coffee": illustrated_theme(
+        "Кофейня", ("☕", "🥐", "🤎"), base=LIGHT,
+        page="#F0DFCE", surface="#FFF9F0", stripe="#F1E4D7", text="#402D25",
+        muted="#6F5446", accent="#884D32", on_accent="#FFFFFF", border="#D3B398",
+        wash="#E1B99C", selection="#EFDBC5",
+    ),
+    "sunset": illustrated_theme(
+        "Закат в пустыне", ("🌵", "☀", "🏜"), base=DARK,
+        page="#301E32", surface="#402A39", stripe="#553649", text="#FFF2E8",
+        muted="#EBC7C1", accent="#FFBB91", on_accent="#412434", border="#765362",
+        wash="#A45E65", selection="#664051",
+    ),
+    "sakura": illustrated_theme(
+        "Сакура", ("🌸", "🍃", "🏮"), base=LIGHT,
+        page="#F6E8E9", surface="#FFFAFA", stripe="#F9E9EB", text="#472B33",
+        muted="#77515C", accent="#A23C5E", on_accent="#FFFFFF", border="#DDB3BE",
+        wash="#E5A7BC", selection="#F6DDE2",
+    ),
+    "noir": illustrated_theme(
+        "Арт-деко", ("✦", "♢", "✧"), base=DARK,
+        page="#19171C", surface="#262229", stripe="#353037", text="#FFF4DF",
+        muted="#D7C8B3", accent="#E9C282", on_accent="#332419", border="#625541",
+        wash="#655135", selection="#453B34",
+    ),
+    "neon": illustrated_theme(
+        "Неоновый город", ("🌃", "⚡", "💿"), base=DARK,
+        page="#18142D", surface="#251D3E", stripe="#372B53", text="#FBF3FF",
+        muted="#D1C3E6", accent="#E3A8FF", on_accent="#351C48", border="#604D78",
+        wash="#962C7B", selection="#4A2D63",
+    ),
+}
+SCHEMES.update({key: (theme.title, theme.palette) for key, theme in ILLUSTRATED_THEMES.items()})
+
+
 HOLIDAY_EMOJI = {"fir": "🎄", "fir_dark": "🎄", "frost": "❄️", "new_year_night": "✨"}
 HOLIDAY_PATTERNS = {
     "fir": (("tree", "snow", "tree", "sparkle"), ("#308769", "#E8818B", "#F8C567")),
