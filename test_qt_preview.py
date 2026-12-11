@@ -470,7 +470,8 @@ class QtMigrationTests(unittest.TestCase):
         opened = Event()
         release = Event()
 
-        def slow_search(*_args, **_kwargs):
+        def slow_search(*_args, progress, **_kwargs):
+            progress("Читаем карточку amoCRM № 1…")
             started.set()
             if checkpoint.wait(3):
                 window.service_deal_request()
@@ -478,13 +479,19 @@ class QtMigrationTests(unittest.TestCase):
             return CrmSnapshot(())
 
         window.resize(980, 590)
+        window.show()
         with (patch.object(window.browser, "open"), patch.object(window.browser, "search", side_effect=slow_search),
               patch.object(window.browser, "show_known_card", side_effect=lambda _id: opened.set()) as show):
             window.connect_crm()
+            self.assertTrue(window.crm_loading.isVisible())
+            self.assertEqual(window.crm_stage.text(), "Подключаемся к amoCRM…")
             try:
                 self.assertTrue(started.wait(3))
                 self.app.processEvents()
                 self.assertEqual((window.width(), window.height()), (980, 590))
+                self.assertEqual(window.crm_stage.text(), "Читаем карточку amoCRM № 1…")
+                self.assertTrue(window.crm_progress.isVisible())
+                self.assertEqual((window.crm_progress.minimum(), window.crm_progress.maximum()), (0, 0))
                 self.assertTrue(window.payment_buttons[0].isEnabled())
                 self.assertTrue(window.paste_debt.isEnabled())
                 self.assertTrue(window.copy_debt.isEnabled())
@@ -498,11 +505,16 @@ class QtMigrationTests(unittest.TestCase):
                 self.assertTrue(opened.wait(3))
                 show.assert_called_once_with("1")
                 window.cancel_crm_button.click()
+                self.assertTrue(window.crm_loading.isVisible())
+                self.assertEqual(window.crm_stage.text(), "Завершаем текущий запрос amoCRM…")
             finally:
                 checkpoint.set()
                 release.set()
             self.wait_for(window.crm_button)
         self.assertIs(window.snapshot, previous)
+        window.show()
+        self.assertFalse(window.crm_loading.isVisible())
+        self.assertTrue(window.crm_label.isVisible())
         self.assertIn("отменено", window.crm_label.text())
         self.assertTrue(window.write_debt_button.isEnabled())
 

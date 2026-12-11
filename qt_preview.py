@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QButtonGroup, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHeaderView, QHBoxLayout,
     QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QStyle, QTabWidget, QTableView, QToolButton,
-    QPlainTextEdit, QInputDialog, QLineEdit,
+    QPlainTextEdit, QProgressBar, QInputDialog, QLineEdit,
     QSizePolicy, QTreeView, QVBoxLayout, QWidget,
 )
 
@@ -341,7 +341,27 @@ class Preview(QMainWindow, QtEditing):
         self.crm_label.setObjectName("muted")
         self.crm_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.crm_label.setWordWrap(True)
-        self.cancel_crm_button = self.button("Отменить обновление", self.cancel_crm)
+        self.crm_loading = QFrame(self.toolbar)
+        self.crm_loading.setObjectName("crmLoading")
+        crm_loading_layout = QHBoxLayout(self.crm_loading)
+        crm_loading_layout.setContentsMargins(10, 5, 10, 5)
+        caption = QLabel("Загрузка amoCRM")
+        caption.setObjectName("crmLoadingTitle")
+        self.crm_progress = QProgressBar()
+        self.crm_progress.setObjectName("crmProgress")
+        self.crm_progress.setAccessibleName("Идёт загрузка данных amoCRM")
+        self.crm_progress.setRange(0, 0)
+        self.crm_progress.setTextVisible(False)
+        self.crm_progress.setFixedSize(72, 10)
+        self.crm_stage = QLabel()
+        self.crm_stage.setWordWrap(True)
+        crm_loading_layout.addWidget(caption)
+        crm_loading_layout.addWidget(self.crm_progress)
+        crm_loading_layout.addWidget(self.crm_stage, 1)
+        self.crm_loading.hide()
+        self.cancel_crm_button = self.button("Отменить", self.cancel_crm)
+        self.cancel_crm_button.setToolTip("Отменить обновление amoCRM")
+        self.cancel_crm_button.setAccessibleName("Отменить обновление amoCRM")
         self.cancel_crm_button.hide()
         self.crm_controls = QWidget()
         crm_controls = QHBoxLayout(self.crm_controls)
@@ -658,6 +678,12 @@ class Preview(QMainWindow, QtEditing):
             #appVersion:hover, #appVersion:focus {{ background: {palette.accent_hover}; border-color: {palette.on_accent}; }}
             #trim {{ background: {trim}; }}
             #muted {{ color: {palette.muted}; }}
+            QFrame#crmLoading {{
+                background: {palette.surface}; border: 1px solid {palette.accent}; border-radius: 6px;
+            }}
+            QLabel#crmLoadingTitle {{ font-weight: 600; }}
+            QProgressBar#crmProgress {{ background: {palette.stripe}; border: 1px solid {palette.border}; }}
+            QProgressBar#crmProgress::chunk {{ background: {palette.accent}; }}
             #sectionTitle {{ color: {palette.title}; font: 600 14pt "Segoe UI"; }}
             #value {{ color: {palette.title}; font: 600 {13 if modern else 17}pt "Segoe UI"; }}
             QTreeView, QTableView, QPlainTextEdit, QInputDialog, QLineEdit, QDateEdit {{
@@ -753,6 +779,7 @@ class Preview(QMainWindow, QtEditing):
             self.toolbar_grid.addWidget(self.crm_label, 1, 1, 1, 3)
             self.toolbar_grid.addWidget(self.alias_button, 1, 4, 1, 2)
             self.toolbar_grid.addWidget(self.compare_button, 1, 6, 1, 2)
+            self.toolbar_grid.addWidget(self.crm_loading, 2, 0, 1, 8)
         else:
             for column, widget in ((0, self.open_file), (1, self.file_label), (4, self.export),
                                    (5, self.open_report_button)):
@@ -765,6 +792,7 @@ class Preview(QMainWindow, QtEditing):
             self.toolbar_grid.addWidget(self.crm_label, 2, 1, 1, 2)
             self.toolbar_grid.addWidget(self.alias_button, 2, 3)
             self.toolbar_grid.addWidget(self.compare_button, 2, 4)
+            self.toolbar_grid.addWidget(self.crm_loading, 3, 0, 1, 6)
         for layout in self.metric_layouts:
             layout.setDirection(QHBoxLayout.Direction.LeftToRight if compact else QHBoxLayout.Direction.TopToBottom)
             layout.setContentsMargins(12, 4 if compact else 7, 12, 4 if compact else 7)
@@ -1073,9 +1101,13 @@ class Preview(QMainWindow, QtEditing):
         self.crm_label.setText(text)
         self.crm_label.setToolTip(text)
 
+    def set_crm_stage(self, text):
+        self.crm_stage.setText(text)
+        self.crm_stage.setToolTip(text)
+
     def show_crm_startup_status(self, text):
         if self.crm_refresh is not None and not self.crm_refresh.is_set():
-            self.set_crm_status(text)
+            self.set_crm_stage(text)
 
     def report_for_crm(self, excluded):
         schools = []
@@ -1103,7 +1135,7 @@ class Preview(QMainWindow, QtEditing):
         mappings = load_mappings(mode.data_path(self.crm_dir / "crm-mappings.json"))
         cache_path = mode.data_path(self.crm_dir / "crm-deal-cache.json")
         cached = load_mappings(cache_path)
-        self.set_crm_status("Подключаемся к amoCRM…")
+        self.set_crm_stage("Подключаемся к amoCRM…")
         self.update_actions()
         alias_refresh = self.queue_alias_refresh()
 
@@ -1136,7 +1168,7 @@ class Preview(QMainWindow, QtEditing):
     def cancel_crm(self):
         if self.crm_refresh is not None:
             self.crm_refresh.set()
-            self.set_crm_status("Завершаем текущий запрос amoCRM…")
+            self.set_crm_stage("Завершаем текущий запрос amoCRM…")
             self.update_actions()
 
     def finish_crm(self, result):
@@ -1233,6 +1265,8 @@ class Preview(QMainWindow, QtEditing):
         active = self.current_class is not None
         self.class_actions.setVisible(active)
         refreshing = self.crm_refresh is not None
+        self.crm_loading.setVisible(refreshing)
+        self.crm_label.setVisible(not refreshing)
         self.crm_button.setEnabled(not refreshing and not self.crm_writing_debt)
         self.cancel_crm_button.setVisible(refreshing)
         self.cancel_crm_button.setEnabled(refreshing and not self.crm_refresh.is_set())
