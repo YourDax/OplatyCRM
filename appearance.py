@@ -115,11 +115,11 @@ class IllustratedTheme:
 
 
 def illustrated_theme(title, motifs, *, base, wash, page, surface, stripe, text,
-                      muted, accent, on_accent, border, selection):
+                      muted, accent, on_accent, border, selection, accent_hover=None):
     palette = replace(
         base, canvas=page, surface=surface, text=text, title=text, muted=muted,
         header=surface, header_text=text, header_muted=muted, border=border,
-        stripe=stripe, hover=selection, accent=accent, accent_hover=accent,
+        stripe=stripe, hover=selection, accent=accent, accent_hover=accent_hover or accent,
         on_accent=on_accent, selection=selection, disabled=stripe,
         disabled_text=muted,
     )
@@ -187,6 +187,14 @@ ILLUSTRATED_THEMES = {
         page="#18142D", surface="#251D3E", stripe="#372B53", text="#FBF3FF",
         muted="#D1C3E6", accent="#E3A8FF", on_accent="#351C48", border="#604D78",
         wash="#962C7B", selection="#4A2D63",
+    ),
+    "banana": illustrated_theme(
+        "Банан 🍌", ("🍌", "✨", "🌿"), base=replace(
+            DARK, warning="#584422", warning_text="#FFDE99",
+        ),
+        page="#1B1811", surface="#272217", stripe="#332A1B", text="#FFF4D6",
+        muted="#D2C29C", accent="#FFD36A", accent_hover="#FFE293", on_accent="#2B1E08",
+        border="#6D572E", wash="#82602B", selection="#514024",
     ),
 }
 SCHEMES.update({key: (theme.title, theme.palette) for key, theme in ILLUSTRATED_THEMES.items()})

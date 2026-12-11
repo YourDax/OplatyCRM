@@ -1,10 +1,21 @@
+from collections import deque
 from math import cos, sin, tau
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QMovie, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient, QRegion
 from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QTreeView, QVBoxLayout, QWidget
 
 from appearance import HOLIDAY_PATTERNS, ILLUSTRATED_THEMES, SCHEMES, IllustratedTheme
+
+
+BANANA_GIF = Path(__file__).with_name("assets") / "banana-loop.gif"
+# Position, relative size and frame delay for each dancer.
+BANANA_SPRITES = (
+    (.09, .17, .85, 0), (.32, .21, 1.00, 13), (.59, .14, .75, 6), (.88, .22, 1.02, 19),
+    (.20, .52, 1.06, 19), (.44, .48, .82, 6), (.70, .52, 1.02, 13), (.96, .54, .77, 0),
+    (.08, .85, .79, 6), (.35, .81, .89, 0), (.62, .83, 1.05, 19), (.88, .88, .81, 13),
+)
 
 
 TREE = (
@@ -109,6 +120,13 @@ def paint_workspace(paint, width, height, scheme, *, show_motifs=True):
     paint.setBrush(Qt.BrushStyle.NoBrush)
     if scheme in ("new-year", "aurora", "sakura") or scheme in WINTER_WORKSPACE_MOTIFS:
         dotted_background(paint, width, height, ink, 27, petals=scheme == "sakura")
+    elif scheme == "banana":
+        dotted_background(paint, width, height, ink, 42)
+        if show_motifs:
+            paint.setOpacity(.32)
+            for motif, (x, y, size) in zip(theme.motifs, ((.16, .32, 24), (.52, .69, 24), (.81, .39, 26))):
+                draw_motif(paint, width * x, height * y, size, motif)
+            paint.setOpacity(1)
     elif scheme in ("pick-me", "matcha", "noir"):
         reach = height if scheme == "matcha" else 2 * height // 3
         step = 18 if scheme == "noir" else 26
@@ -140,7 +158,7 @@ def paint_workspace(paint, width, height, scheme, *, show_motifs=True):
         paint.setBrush(ink)
         paint.drawEllipse(QPointF(.61 * width, 1.24 * height), .72 * width, .59 * height)
 
-    if not show_motifs:
+    if not show_motifs or scheme == "banana":
         return
     paint.setOpacity(.64)
     paint.setPen(QColor(palette.accent))
@@ -152,15 +170,66 @@ def paint_workspace(paint, width, height, scheme, *, show_motifs=True):
 class ThemeWorkspace(QWidget):
     def __init__(self):
         super().__init__()
+        self.setObjectName("themeWorkspace")
         self.scheme = None
         self.backdrop = None
         self.backdrop_key = None
+        self.banana_movie = None
+        self.banana_frames = deque(maxlen=1 + max(delay for _, _, _, delay in BANANA_SPRITES))
 
     def set_scheme(self, scheme):
         if self.scheme != scheme:
             self.scheme = scheme
             self.backdrop = self.backdrop_key = None
+            if self.banana_movie is not None:
+                self.banana_movie.stop()
+                self.banana_movie.deleteLater()
+                self.banana_movie = None
+                self.banana_frames.clear()
+            if scheme == "banana":
+                self.banana_movie = QMovie(str(BANANA_GIF), parent=self)
+                self.banana_movie.frameChanged.connect(self.update_banana)
+                if self.isVisible() and self.banana_movie.isValid():
+                    self.banana_movie.start()
             self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.banana_movie is not None and self.banana_movie.isValid():
+            if self.banana_movie.state() == QMovie.MovieState.Paused:
+                self.banana_movie.setPaused(False)
+            else:
+                self.banana_movie.start()
+
+    def hideEvent(self, event):
+        if self.banana_movie is not None:
+            self.banana_movie.setPaused(True)
+        super().hideEvent(event)
+
+    def banana_sprites(self):
+        size = min(self.width() / 7, self.height() * .28, 180)
+        for x, y, scale, delay in BANANA_SPRITES:
+            height = size * scale
+            width = height * 144 / 218
+            yield QRectF(self.width() * x - width / 2, self.height() * y - height / 2,
+                         width, height), delay
+
+    def update_banana(self):
+        frame = self.banana_movie.currentPixmap()
+        if frame.isNull():
+            return
+        self.banana_frames.appendleft(frame)
+        dirty = QRegion()
+        for bounds, _ in self.banana_sprites():
+            dirty += QRegion(bounds.toAlignedRect())
+        self.update(dirty)
+
+    def paint_bananas(self, paint):
+        paint.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        paint.setOpacity(.62)
+        for bounds, delay in self.banana_sprites():
+            frame = self.banana_frames[min(delay, len(self.banana_frames) - 1)]
+            paint.drawPixmap(bounds, frame, QRectF(frame.rect()))
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -178,6 +247,8 @@ class ThemeWorkspace(QWidget):
             self.backdrop_key = key
         with QPainter(self) as paint:
             paint.drawPixmap(0, 0, self.backdrop)
+            if self.banana_frames:
+                self.paint_bananas(paint)
 
 
 
@@ -202,7 +273,15 @@ def theme_preview_icon(scheme, scale):
         for y in (24, 34):
             paint.drawRoundedRect(QRectF(14, y, 42, 7), 2, 2)
         paint.setPen(QColor(palette.accent))
-        draw_motif(paint, 87, 28, 31, theme.motifs[0])
+        banana = QPixmap(str(BANANA_GIF)) if scheme == "banana" else QPixmap()
+        if banana.isNull():
+            draw_motif(paint, 87, 28, 31, theme.motifs[0])
+        else:
+            paint.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            paint.setOpacity(.54)
+            paint.drawPixmap(QRectF(64, 15, 23, 35), banana, QRectF(banana.rect()))
+            paint.setOpacity(1)
+            paint.drawPixmap(QRectF(83, 4, 30, 45), banana, QRectF(banana.rect()))
         draw_motif(paint, 105, 41, 17, theme.motifs[1])
     return QIcon(pixmap)
 

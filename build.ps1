@@ -22,8 +22,9 @@ try {
 
     $versionFile = Join-Path $PSScriptRoot "VERSION"
     $iconFile = Join-Path $PSScriptRoot "oplati.ico"
+    $bananaGif = Join-Path $PSScriptRoot "assets\banana-loop.gif"
     $options = @("--noconfirm", "--clean", "--windowed", "--onefile", "--name", "Oplati-portable",
-                 "--icon", $iconFile, "--add-data", "${iconFile}:.",
+                 "--icon", $iconFile, "--add-data", "${iconFile}:.", "--add-data", "${bananaGif}:assets",
                  "--collect-data", "playwright", "--add-data", "${versionFile}:.", "--workpath", ".build\work-crm",
                  "--specpath", ".build", "--distpath", $OutputDirectory, "qt_preview.py")
     & $Python -S -m PyInstaller @options

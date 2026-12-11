@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 try:
     from PySide6.QtCore import QDate, QMimeData, QPointF, Qt, QTimer, QUrl
-    from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QPalette
+    from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QMovie, QPalette
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QComboBox, QDateEdit, QDialogButtonBox, QLineEdit, QPlainTextEdit, QPushButton, QToolButton, QTreeView
 except ModuleNotFoundError as error:
@@ -721,6 +721,31 @@ class QtMigrationTests(unittest.TestCase):
                 self.assertEqual(colors.color(QPalette.ColorRole.Base).name().upper(), palette.surface)
                 self.assertEqual(colors.color(QPalette.ColorRole.Text).name().upper(), palette.text)
                 self.assertEqual(colors.color(QPalette.ColorRole.HighlightedText).name().upper(), palette.text)
+
+    def test_banana_background_loops_and_stops_when_switching_themes(self):
+        window = self.window
+        window.show()
+        window.select_theme(window.theme_picker.findData("banana"))
+        movie = window.body.banana_movie
+        self.assertTrue(movie.isValid())
+        self.assertEqual(movie.loopCount(), -1)
+        self.assertEqual(movie.state(), QMovie.MovieState.Running)
+        self.assertEqual(load_appearance(window.own_appearance_path).scheme, "banana")
+
+        for width in (980, 1290):
+            window.resize(width, 755)
+            self.app.processEvents()
+            margins = window.body_layout.contentsMargins()
+            self.assertEqual(margins.left(), margins.right())
+            sprites = list(window.body.banana_sprites())
+            self.assertGreater(len(sprites), 6)
+            self.assertGreater(len({delay for _, delay in sprites}), 1)
+        window.hide()
+        self.assertEqual(movie.state(), QMovie.MovieState.Paused)
+        window.show()
+        self.assertEqual(movie.state(), QMovie.MovieState.Running)
+        window.select_theme(window.theme_picker.findData("light"))
+        self.assertIsNone(window.body.banana_movie)
 
     def test_browser_actions_and_all_themes_keep_selected_class(self):
         window = self.window

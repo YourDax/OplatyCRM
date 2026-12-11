@@ -32,7 +32,8 @@ from payment_mode import (
 import updater
 from payments import ClassPayments, DailyReport, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import (
-    FESTIVE_COLORS, THEME_PREVIEW_SIZE, WORKSPACE_THEMES, HolidayHeader, SchoolsTree, StartupSplash, ThemeWorkspace, UploadBanner,
+    FESTIVE_COLORS, THEME_PREVIEW_SIZE, WORKSPACE_THEMES,
+    HolidayHeader, SchoolsTree, StartupSplash, ThemeWorkspace, UploadBanner,
     theme_preview_icon,
 )
 from qt_editing import QtEditing
@@ -647,7 +648,8 @@ class Preview(QMainWindow, QtEditing):
         self.payment_table.viewport().update()
         self.title.setText("Оплаты по школам")
         self.theme_picker.setCurrentIndex(self.theme_picker.findData(self.appearance.scheme))
-        self.trim.setVisible(festive is not None)
+        banana = resolved.scheme == "banana"
+        self.trim.setVisible(festive is not None or banana)
         has_background = resolved.scheme in WORKSPACE_THEMES
         self.body.set_scheme(resolved.scheme if has_background else None)
         self.upload_banner.set_appearance(resolved)
@@ -662,14 +664,19 @@ class Preview(QMainWindow, QtEditing):
                 f"stop:0.35 {festive[1]}, stop:0.67 {festive[2]}, stop:1 transparent)"
                 if festive else palette.accent)
         surface = QColor(palette.surface)
-        panel_background = (f"rgba({surface.red()}, {surface.green()}, {surface.blue()}, 195)"
+        panel_opacity = 174 if banana else 195
+        panel_background = (f"rgba({surface.red()}, {surface.green()}, {surface.blue()}, {panel_opacity})"
                             if has_background else palette.surface)
         splitter_background = "transparent" if has_background else palette.canvas
+        themed_tables = """
+            #themeWorkspace QTreeView, #themeWorkspace QTableView { background: transparent; }
+        """ if banana else ""
         self.setStyleSheet(f"""
             QWidget {{ font: 10pt "Segoe UI"; color: {palette.text}; }}
             #canvas, QDialog, QMessageBox, QMenu {{ background: {palette.canvas}; }}
-            #panel {{ background: {panel_background}; border-radius: {8 if festive else 0}px; }}
-            QTabWidget::pane {{ background: {palette.surface}; border-radius: {8 if festive else 0}px; }}
+            #panel {{ background: {panel_background}; border-radius: {8 if festive or banana else 0}px; }}
+            QTabWidget::pane {{ background: {"transparent" if banana else palette.surface};
+                border-radius: {8 if festive or banana else 0}px; }}
             #hero {{ background: {palette.header}; }}
             #heroTitle {{ color: {palette.header_text}; font: 600 {18 if modern else 22}pt "Segoe UI"; }}
             #heroSubtitle {{ color: {palette.header_muted}; }}
@@ -743,6 +750,7 @@ class Preview(QMainWindow, QtEditing):
                 border: 1px solid {palette.muted}; border-radius: 3px; background: {palette.surface};
             }}
             QSplitter::handle {{ background: {splitter_background}; }}
+            {themed_tables}
         """)
 
     def resizeEvent(self, event):
@@ -758,10 +766,11 @@ class Preview(QMainWindow, QtEditing):
         self.hero_layout.setContentsMargins(hero_side, hero_vertical, hero_side, hero_vertical)
         body_side = 14 if compact else 22
         has_background = self.appearance.scheme in WORKSPACE_THEMES
-        if has_background:
+        roomy_background = has_background and not (compact and self.appearance.scheme == "banana")
+        if roomy_background:
             body_side += 13
-        self.body_layout.setContentsMargins(body_side, 14 if has_background else 8, body_side, 6)
-        self.body_layout.setSpacing(10 if has_background else -1)
+        self.body_layout.setContentsMargins(body_side, 14 if roomy_background else 8, body_side, 6)
+        self.body_layout.setSpacing(10 if roomy_background else -1)
         toolbar_vertical = 5 if compact else 8
         self.toolbar_grid.setContentsMargins(12, toolbar_vertical, 12, toolbar_vertical)
         self.open_file.setText("Загрузить Excel…" if modern else "Загрузить оплаты…")
