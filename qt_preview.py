@@ -32,7 +32,7 @@ from payment_mode import (
 import updater
 from payments import ClassPayments, DailyReport, Payment, PaymentPeriod, SchoolPayments, key as payment_key, read_payments
 from qt_appearance import (
-    FESTIVE_COLORS, THEME_PREVIEW_SIZE, HolidayHeader, SchoolsTree, StartupSplash, UploadBanner,
+    FESTIVE_COLORS, THEME_PREVIEW_SIZE, WORKSPACE_THEMES, HolidayHeader, SchoolsTree, StartupSplash, ThemeWorkspace, UploadBanner,
     theme_preview_icon,
 )
 from qt_editing import QtEditing
@@ -330,9 +330,9 @@ class Preview(QMainWindow, QtEditing):
         self.trim.setFixedHeight(3)
         outer.addWidget(self.trim)
 
-        body = QWidget()
-        outer.addWidget(body, 1)
-        self.body_layout = QVBoxLayout(body)
+        self.body = ThemeWorkspace()
+        outer.addWidget(self.body, 1)
+        self.body_layout = QVBoxLayout(self.body)
         self.upload_banner = UploadBanner()
         self.upload_banner.clicked.connect(self.choose_file)
         self.body_layout.addWidget(self.upload_banner)
@@ -644,6 +644,8 @@ class Preview(QMainWindow, QtEditing):
         self.title.setText("Оплаты по школам")
         self.theme_picker.setCurrentIndex(self.theme_picker.findData(self.appearance.scheme))
         self.trim.setVisible(festive is not None)
+        has_background = resolved.scheme in WORKSPACE_THEMES
+        self.body.set_scheme(resolved.scheme if has_background else None)
         self.upload_banner.set_appearance(resolved)
         self.hero.set_appearance(self.appearance)
         self.schools.set_appearance(self.appearance)
@@ -655,10 +657,15 @@ class Preview(QMainWindow, QtEditing):
         trim = (f"qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 transparent, "
                 f"stop:0.35 {festive[1]}, stop:0.67 {festive[2]}, stop:1 transparent)"
                 if festive else palette.accent)
+        surface = QColor(palette.surface)
+        panel_background = (f"rgba({surface.red()}, {surface.green()}, {surface.blue()}, 195)"
+                            if has_background else palette.surface)
+        splitter_background = "transparent" if has_background else palette.canvas
         self.setStyleSheet(f"""
             QWidget {{ font: 10pt "Segoe UI"; color: {palette.text}; }}
             #canvas, QDialog, QMessageBox, QMenu {{ background: {palette.canvas}; }}
-            #panel, QTabWidget::pane {{ background: {palette.surface}; border-radius: {8 if festive else 0}px; }}
+            #panel {{ background: {panel_background}; border-radius: {8 if festive else 0}px; }}
+            QTabWidget::pane {{ background: {palette.surface}; border-radius: {8 if festive else 0}px; }}
             #hero {{ background: {palette.header}; }}
             #heroTitle {{ color: {palette.header_text}; font: 600 {18 if modern else 22}pt "Segoe UI"; }}
             #heroSubtitle {{ color: {palette.header_muted}; }}
@@ -725,7 +732,7 @@ class Preview(QMainWindow, QtEditing):
             QTreeView#schools::indicator:unchecked {{
                 border: 1px solid {palette.muted}; border-radius: 3px; background: {palette.surface};
             }}
-            QSplitter::handle {{ background: {palette.canvas}; }}
+            QSplitter::handle {{ background: {splitter_background}; }}
         """)
 
     def resizeEvent(self, event):
@@ -740,7 +747,11 @@ class Preview(QMainWindow, QtEditing):
         hero_side, hero_vertical = (18, 5) if compact else (25, 12)
         self.hero_layout.setContentsMargins(hero_side, hero_vertical, hero_side, hero_vertical)
         body_side = 14 if compact else 22
-        self.body_layout.setContentsMargins(body_side, 8, body_side, 6)
+        has_background = self.appearance.scheme in WORKSPACE_THEMES
+        if has_background:
+            body_side += 13
+        self.body_layout.setContentsMargins(body_side, 14 if has_background else 8, body_side, 6)
+        self.body_layout.setSpacing(10 if has_background else -1)
         toolbar_vertical = 5 if compact else 8
         self.toolbar_grid.setContentsMargins(12, toolbar_vertical, 12, toolbar_vertical)
         self.open_file.setText("Загрузить Excel…" if modern else "Загрузить оплаты…")
@@ -866,7 +877,7 @@ class Preview(QMainWindow, QtEditing):
             card.setObjectName("themeCard")
             card.setAccessibleName(theme.title)
             card.setText(theme.title)
-            card.setIcon(theme_preview_icon(theme, dialog.devicePixelRatioF()))
+            card.setIcon(theme_preview_icon(key, dialog.devicePixelRatioF()))
             card.setIconSize(THEME_PREVIEW_SIZE)
             card.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)

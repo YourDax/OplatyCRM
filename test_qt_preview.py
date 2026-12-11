@@ -15,7 +15,7 @@ except ModuleNotFoundError as error:
         raise
     raise unittest.SkipTest("Qt tests require PySide6-Essentials") from error
 
-from appearance import Appearance, ILLUSTRATED_THEMES, SCHEMES, load_appearance
+from appearance import HOLIDAY_PATTERNS, Appearance, ILLUSTRATED_THEMES, SCHEMES, load_appearance
 from crm_browser import Card, CrmSnapshot, DebtUpdate, Note
 from qt_preview import PaymentsTable, Preview
 from payment_mode import PaymentMode, load_tariffs
@@ -651,6 +651,28 @@ class QtMigrationTests(unittest.TestCase):
                 self.assertEqual(window.appearance, expected)
                 self.assertEqual(load_appearance(window.own_appearance_path, default=previous), expected)
                 self.assertEqual(window.schools.currentIndex(), selected_class)
+
+    def test_theme_background_is_visible_after_opening_excel(self):
+        window = self.window
+        self.assertFalse(window.upload_banner.isVisible())
+        self.assertTrue(window.payments.rows)
+
+        def margin_colors(scheme):
+            window.appearance = Appearance("modern", scheme)
+            window.apply_appearance()
+            self.app.processEvents()
+            sample = window.body.grab().toImage()
+            scale = sample.devicePixelRatio()
+            return tuple(sample.pixelColor(round(x * scale), round(y * scale)).name()
+                         for x, y in ((5, 20), (12, 150), (6, 250)))
+
+        plain = margin_colors("light")
+        self.assertEqual(len(set(plain)), 1)
+        illustrated_schemes = (*ILLUSTRATED_THEMES, *HOLIDAY_PATTERNS)
+        scenes = {margin_colors(scheme) for scheme in illustrated_schemes}
+        self.assertEqual(len(scenes), len(illustrated_schemes))
+        self.assertTrue(all(len(set(scene)) > 1 for scene in scenes))
+        self.assertEqual(margin_colors("light"), plain)
 
     def test_dark_theme_palette_applies_to_dialog_inputs(self):
         for scheme in ("graphite", "new_year_night"):

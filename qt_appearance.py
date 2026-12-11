@@ -1,10 +1,10 @@
 from math import cos, sin, tau
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QTreeView, QVBoxLayout
+from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
+from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QTreeView, QVBoxLayout, QWidget
 
-from appearance import HOLIDAY_PATTERNS, ILLUSTRATED_THEMES
+from appearance import HOLIDAY_PATTERNS, ILLUSTRATED_THEMES, SCHEMES, IllustratedTheme
 
 
 TREE = (
@@ -21,8 +21,20 @@ FESTIVE_COLORS = {
     "frost": ("#21617A", "#D3F0FF", "#A2DACB"),
 }
 
+WINTER_WORKSPACE_MOTIFS = {
+    "fir": ("🎄", "❄", "🎁"),
+    "fir_dark": ("🎄", "❄", "🎁"),
+    "frost": ("❄", "✧", "❅"),
+    "new_year_night": ("✨", "❄", "🌙"),
+}
+WORKSPACE_THEMES = {
+    **ILLUSTRATED_THEMES,
+    **{scheme: IllustratedTheme(*SCHEMES[scheme], FESTIVE_COLORS[scheme][2], motifs)
+       for scheme, motifs in WINTER_WORKSPACE_MOTIFS.items()},
+}
 
-def paint_theme_art(paint, bounds, theme, *, header=False, preview=False):
+
+def paint_theme_art(paint, bounds, theme, *, header=False):
     palette = theme.palette
     paint.save()
     paint.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -38,13 +50,11 @@ def paint_theme_art(paint, bounds, theme, *, header=False, preview=False):
     paint.fillRect(bounds, gradient)
 
     # Keep the text area of the header and the centre of the upload banner quiet.
-    if preview:
-        positions = ((.73, .5, 31), (.89, .72, 17))
-    elif header:
+    if header:
         positions = ((.56, .42, 26), (.79, .76, 19), (.96, .24, 23))
     else:
         positions = ((.18, .42, 37), (.80, .35, 29), (.89, .73, 21))
-    paint.setOpacity(1 if preview else .14 if header else .40)
+    paint.setOpacity(.14 if header else .40)
     paint.setPen(QColor(palette.accent))
     for motif, (x, y, size) in zip(theme.motifs, positions):
         draw_motif(paint, bounds.left() + bounds.width() * x, bounds.top() + bounds.height() * y, size, motif)
@@ -59,17 +69,130 @@ def draw_motif(paint, x, y, size, motif):
     paint.drawText(area, Qt.AlignmentFlag.AlignCenter, motif)
 
 
+def dotted_background(paint, width, height, color, spacing, *, petals=False):
+    paint.setPen(Qt.PenStyle.NoPen)
+    paint.setBrush(color)
+    for row, y in enumerate(range(8, height, spacing)):
+        for column, x in enumerate(range(8 + (row % 2) * (spacing // 2), width, spacing)):
+            radius = (1.3, 2.5, 1.8)[(row * 2 + column) % 3]
+            paint.drawEllipse(QPointF(x, y), radius * (2 if petals else 1), radius)
+
+
+def glow(paint, bounds, center, radius, color, opacity):
+    edge = QColor(color)
+    edge.setAlpha(0)
+    color = QColor(color)
+    color.setAlphaF(opacity)
+    gradient = QRadialGradient(center, radius)
+    gradient.setColorAt(0, color)
+    gradient.setColorAt(1, edge)
+    paint.fillRect(bounds, gradient)
+
+
+def paint_workspace(paint, width, height, scheme, *, show_motifs=True):
+    theme = WORKSPACE_THEMES[scheme]
+    palette = theme.palette
+    bounds = QRectF(0, 0, width, height)
+    paint.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    background = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
+    background.setColorAt(0, QColor(palette.selection))
+    background.setColorAt(.55, QColor(palette.canvas))
+    background.setColorAt(1, QColor(palette.stripe))
+    paint.fillRect(bounds, background)
+    glow(paint, bounds, QPointF(.88 * width, .16 * height), .67 * width, theme.wash, .58)
+    glow(paint, bounds, QPointF(.02 * width, .82 * height), .44 * width, palette.accent, .20)
+
+    ink = QColor(palette.accent)
+    ink.setAlphaF(.24)
+    paint.setPen(QPen(ink, 1.2))
+    paint.setBrush(Qt.BrushStyle.NoBrush)
+    if scheme in ("new-year", "aurora", "sakura") or scheme in WINTER_WORKSPACE_MOTIFS:
+        dotted_background(paint, width, height, ink, 27, petals=scheme == "sakura")
+    elif scheme in ("pick-me", "matcha", "noir"):
+        reach = height if scheme == "matcha" else 2 * height // 3
+        step = 18 if scheme == "noir" else 26
+        for x in range(-reach, width + reach, step):
+            paint.drawLine(QPointF(x, 0), QPointF(x + reach, height))
+            if scheme == "noir":
+                paint.drawLine(QPointF(x, 0), QPointF(x - reach, height))
+    elif scheme in ("ocean", "coffee"):
+        center = QPointF(.84 * width, -.12 * height) if scheme == "ocean" else QPointF(.12 * width, .8 * height)
+        for radius in range(24, width + height // 2, 28 if scheme == "ocean" else 46):
+            paint.drawEllipse(center, radius, radius * (.62 if scheme == "ocean" else .91))
+    elif scheme == "neon":
+        for x in range(0, width, 27):
+            paint.drawLine(x, 0, x, height)
+        for y in range(0, height, 27):
+            paint.drawLine(0, y, width, y)
+
+    if scheme in ("aurora", "new_year_night"):
+        for displacement, opacity in ((0, .20), (17, .12), (33, .07)):
+            ribbon = QPainterPath(QPointF(0, .68 * height + displacement))
+            ribbon.cubicTo(.35 * width, .17 * height + displacement,
+                           .64 * width, .71 * height + displacement, width, .18 * height + displacement)
+            tint = QColor(palette.accent)
+            tint.setAlphaF(opacity)
+            paint.strokePath(ribbon, QPen(tint, 13))
+    elif scheme == "sunset":
+        glow(paint, bounds, QPointF(.77 * width, .28 * height), .28 * height, palette.accent, .7)
+        paint.setPen(Qt.PenStyle.NoPen)
+        paint.setBrush(ink)
+        paint.drawEllipse(QPointF(.61 * width, 1.24 * height), .72 * width, .59 * height)
+
+    if not show_motifs:
+        return
+    paint.setOpacity(.64)
+    paint.setPen(QColor(palette.accent))
+    size = min(112, max(54, height // 6))
+    for motif, (x, y, factor) in zip(theme.motifs, ((.963, .18, 1), (.036, .47, .77), (.955, .89, .93))):
+        draw_motif(paint, width * x, height * y, round(size * factor), motif)
+
+
+class ThemeWorkspace(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.scheme = None
+        self.backdrop = None
+        self.backdrop_key = None
+
+    def set_scheme(self, scheme):
+        if self.scheme != scheme:
+            self.scheme = scheme
+            self.backdrop = self.backdrop_key = None
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.scheme is None or self.size().isEmpty():
+            return
+        scale = self.devicePixelRatioF()
+        width, height = self.width(), self.height()
+        key = (width, height, scale)
+        if self.backdrop_key != key:
+            self.backdrop = QPixmap(round(width * scale), round(height * scale))
+            self.backdrop.setDevicePixelRatio(scale)
+            self.backdrop.fill(QColor(WORKSPACE_THEMES[self.scheme].palette.canvas))
+            with QPainter(self.backdrop) as paint:
+                paint_workspace(paint, width, height, self.scheme)
+            self.backdrop_key = key
+        with QPainter(self) as paint:
+            paint.drawPixmap(0, 0, self.backdrop)
+
+
+
 THEME_PREVIEW_SIZE = QSize(120, 58)
 
 
-def theme_preview_icon(theme, scale):
+def theme_preview_icon(scheme, scale):
+    theme = ILLUSTRATED_THEMES[scheme]
     width, height = THEME_PREVIEW_SIZE.width(), THEME_PREVIEW_SIZE.height()
     pixmap = QPixmap(round(width * scale), round(height * scale))
     pixmap.setDevicePixelRatio(scale)
     palette = theme.palette
     pixmap.fill(QColor(palette.canvas))
     with QPainter(pixmap) as paint:
-        paint_theme_art(paint, QRectF(0, 0, width, height), theme, preview=True)
+        paint_workspace(paint, width, height, scheme, show_motifs=False)
         paint.setPen(Qt.PenStyle.NoPen)
         paint.setBrush(QColor(palette.surface))
         paint.drawRoundedRect(QRectF(8, 8, 55, 42), 5, 5)
@@ -78,6 +201,9 @@ def theme_preview_icon(theme, scale):
         paint.setBrush(QColor(palette.stripe))
         for y in (24, 34):
             paint.drawRoundedRect(QRectF(14, y, 42, 7), 2, 2)
+        paint.setPen(QColor(palette.accent))
+        draw_motif(paint, 87, 28, 31, theme.motifs[0])
+        draw_motif(paint, 105, 41, 17, theme.motifs[1])
     return QIcon(pixmap)
 
 
