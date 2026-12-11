@@ -730,9 +730,11 @@ class QtMigrationTests(unittest.TestCase):
         updated = Card(card.id, card.title, (Note("10", remaining, 2),))
         with patch.object(window.browser, "update_debt", return_value=DebtUpdate(updated, "Примечание «Долг» обновлено.", True)) as save:
             window.write_debt_button.click()
+            self.assertEqual("Сохраняем долг…", window.write_debt_button.text())
             self.wait_for(window.crm_button)
             save.assert_called_once_with(card, remaining, mode=window.current_mode)
             self.assertEqual((updated,), window.snapshot.cards)
+            self.assertEqual("Примечание «Долг» обновлено.", window.statusBar().currentMessage())
         self.assertEqual(statuses, window.payments.statuses)
         self.assertEqual(reviews, window.payments.reviews)
         self.assertEqual(status_cell.data(), "Совпали имя и фамилия")

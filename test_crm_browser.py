@@ -433,14 +433,21 @@ class BrowserCrmTest(unittest.TestCase):
             return {"id": id_, "entity_id": 1, "note_type": "common", "params": {"text": text}}
 
         with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
-            for existing, ui_only in ((False, False), (True, False), (False, True), (True, True)):
-                with self.subTest(existing=existing, ui_only=ui_only), browser.new_context() as context:
+            for existing, ui_only, failure in (
+                (False, False, None), (True, False, None), (False, True, None), (True, True, None),
+                (False, False, "tasks"), (False, False, "confirmation"), (True, True, "confirmation"),
+            ):
+                with self.subTest(existing=existing, ui_only=ui_only, failure=failure), browser.new_context() as context:
                     notes = {10: note(10, order)}
                     if existing:
                         notes[20] = note(20, first_debt)
                     writes = []
+                    task_failures = 0
+                    confirmation_failures = 2 if failure == "confirmation" else 0
+                    write_accepted = False
 
                     def respond(route):
+                        nonlocal task_failures, confirmation_failures, write_accepted
                         request = route.request
                         path = urlsplit(request.url).path
                         if path == "/leads/detail/1":
@@ -472,13 +479,22 @@ class BrowserCrmTest(unittest.TestCase):
                         elif path == "/api/v4/leads/1":
                             route.fulfill(json=lead(1, "НГ 1б 1101"))
                         elif path == "/api/v4/tasks":
-                            route.fulfill(json={"_embedded": {"tasks": []}})
+                            if task_failures:
+                                task_failures -= 1
+                                route.fulfill(status=503)
+                            else:
+                                route.fulfill(json={"_embedded": {"tasks": []}})
                         elif request.method == "GET" and path == notes_path:
-                            route.fulfill(json={"_embedded": {"notes": list(notes.values())}})
+                            if write_accepted and confirmation_failures:
+                                confirmation_failures -= 1
+                                route.fulfill(status=503)
+                            else:
+                                route.fulfill(json={"_embedded": {"notes": list(notes.values())}})
                         elif path.startswith("/fixture/save/"):
                             writes.append(("UI", path))
                             id_ = int(path.rsplit("/", 1)[-1]) or 21
                             notes[id_] = note(id_, request.post_data)
+                            write_accepted = True
                             route.fulfill(status=204)
                         else:
                             writes.append((request.method, path))
@@ -489,11 +505,18 @@ class BrowserCrmTest(unittest.TestCase):
                             id_ = 21 if request.method == "POST" else int(path.rsplit("/", 1)[-1])
                             model = payload[0] if request.method == "POST" else payload
                             notes[id_] = {**model, "id": id_, "entity_id": 1}
+                            write_accepted = True
                             route.fulfill(status=200, json={"_embedded": {"notes": [{"id": id_}]}})
 
                     context.route("https://crm.test/**", respond)
                     crm.page = context.new_page()
                     original = crm.read_card("1")
+                    if failure == "tasks":
+                        task_failures = 4
+                        with self.assertRaisesRegex(CrmError, "Не удалось прочитать задачи сделки"):
+                            crm.update_debt(original, "Долг: нет")
+                        self.assertEqual([], writes)
+                        task_failures = 2
                     result = crm.update_debt(original, "Долг: нет")
                     id_ = 20 if existing else 21
                     expected = [("PATCH", f"{notes_path}/20")] if existing else [("POST", notes_path)]

@@ -1256,11 +1256,14 @@ class Preview(QMainWindow, QtEditing):
             "Сохраняется примечание в amoCRM." if self.crm_writing_debt else
             "Для класса нужна однозначно найденная сделка." if card is None else ""
         )
+        self.write_debt_button.setText("Сохраняем долг…" if self.crm_writing_debt else "Обновить долг в amoCRM")
         self.write_debt_button.setEnabled(not refreshing and not self.crm_writing_debt and self.opening_deal is None
                                           and card is not None and not card.read_error and len(card.debts) <= 1
                                           and can_copy)
         self.write_debt_button.setToolTip(
             "Дождитесь обновления amoCRM." if refreshing else
+            "Сохраняется примечание в amoCRM." if self.crm_writing_debt else
+            "Дождитесь открытия сделки." if self.opening_deal is not None else
             "Для сохранения нужна проверенная сделка и список должников." if not card or not can_copy else
             "Проверьте примечания «Долг» в открытой сделке." if card.read_error or len(card.debts) > 1 else ""
         )
@@ -1325,12 +1328,14 @@ class Preview(QMainWindow, QtEditing):
         try:
             update = value.result()
         except Exception as error:
-            self.set_crm_status(self.crm_error(error))
+            message = self.crm_error(error)
         else:
             if update.saved and scope == self.crm_scope() and snapshot is self.snapshot and update.card not in snapshot.cards:
                 # The saved debt is the result of this reconciliation, not its input.
                 self.snapshot = snapshot.with_card(update.card)
-            self.set_crm_status(update.message)
+            message = update.message
+        self.set_crm_status(message)
+        self.statusBar().showMessage(message, 15000)
         self.update_actions()
 
     def warning_lines(self):

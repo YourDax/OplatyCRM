@@ -810,7 +810,7 @@ class BrowserCrm:
         if tab is None:
             tab = self.open_card(original.id)
         self.ensure_no_draft()
-        current = self.read_card(original.id, opened=True, mode=mode)
+        current = self.read_card_for_debt(original, mode)
         if current != original:
             return DraftResult(current, "Карточка изменилась. Проверьте новый список перед заполнением.", False)
         if len(current.debts) > 1:
@@ -836,7 +836,7 @@ class BrowserCrm:
     def update_debt(self, original, text, *, mode=PaymentMode.NEW_YEAR):
         tab = self.open_card(original.id)
         self.ensure_no_draft()
-        current = self.read_card(original.id, opened=True, mode=mode)
+        current = self.read_card_for_debt(original, mode)
         if current.debts != original.debts or current.as_deal() != original.as_deal():
             return DebtUpdate(current, "Данные сделки изменились. Обновите amoCRM и проверьте список должников.")
         if len(current.debts) > 1:
@@ -864,6 +864,14 @@ class BrowserCrm:
             except BrowserError:
                 pass
         return result
+
+    def read_card_for_debt(self, original, mode):
+        current = self.read_card(original.id, opened=True, mode=mode)
+        if current.source_error and current != original:
+            current = self.read_card(original.id, opened=True, mode=mode)
+            if current.source_error and current != original:
+                raise CrmError(f"{current.source_error} Повторите обновление долга.")
+        return current
 
     def send_debt_note(self, tab, deal_id, note, text):
         self.check_stop()
@@ -911,22 +919,24 @@ class BrowserCrm:
 
     def confirm_debt_update(self, tab, current, note, text):
         original_ids = {item.id for item in current.notes}
-        try:
-            for attempt in range(3):
+        for attempt in range(3):
+            try:
                 if attempt:
                     tab.wait_for_timeout(500 * attempt)
                 notes = self.read_notes(current.id)
-                matches = [item for item in notes if item.text.strip() == text.strip()
-                           and (item.id == note.id if note else item.id not in original_ids)]
-                if len(matches) == 1:
-                    self.draft_pending = False
-                    return DebtUpdate(
-                        replace(current, notes=notes),
-                        "Примечание «Долг» обновлено." if note else "Примечание «Долг» создано.",
-                        saved=True,
-                    )
-        except (BrowserError, CrmError):
-            pass
+            except (BrowserError, CrmError):
+                if tab.is_closed():
+                    break
+                continue
+            matches = [item for item in notes if item.text.strip() == text.strip()
+                       and (item.id == note.id if note else item.id not in original_ids)]
+            if len(matches) == 1:
+                self.draft_pending = False
+                return DebtUpdate(
+                    replace(current, notes=notes),
+                    "Примечание «Долг» обновлено." if note else "Примечание «Долг» создано.",
+                    saved=True,
+                )
         raise CrmError("amoCRM не подтвердила сохранение. Проверьте примечание в сделке перед повторной попыткой.")
 
     @staticmethod
