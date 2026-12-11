@@ -290,7 +290,7 @@ class BrowserCrm:
         if not dashboard or (keep_view and self.page.url.startswith(self.origin + "/")):
             return
         try:
-            self.navigate("/dashboard/")
+            self.navigate("/dashboard/", wait_until="commit" if keep_view else "domcontentloaded")
         except CrmHttpError as error:
             if error.status not in (401, 403):
                 raise
@@ -658,7 +658,7 @@ class BrowserCrm:
                         .some(element => element.getClientRects().length);
             }""", arg=count, timeout=5000)
 
-    def search(self, report, mappings, school_aliases=None, *, cached_deals=None, refresh=False):
+    def search(self, report, mappings, school_aliases=None, *, cached_deals=None, refresh=False, progress=None):
         self.ensure_pipeline()
         mode = report.mode
         cached_deals = cached_deals or {}
@@ -675,6 +675,8 @@ class BrowserCrm:
         def read(id_):
             if id_ not in read_cards and id_ not in errors:
                 self.check_stop()
+                if progress is not None:
+                    progress(f"Читаем карточку amoCRM № {len(read_cards) + len(errors) + 1}…")
                 try:
                     read_cards[id_] = self.read_card(id_, mode=mode)
                 except (CrmError, BrowserError) as error:
@@ -686,7 +688,7 @@ class BrowserCrm:
                         invalid_cards.add(id_)
             return read_cards.get(id_)
 
-        for school in report.schools:
+        for index, school in enumerate(report.schools, start=1):
             self.check_stop()
             school_code = payment_school_code(school.name, school_aliases)
             pending = {}
@@ -709,6 +711,8 @@ class BrowserCrm:
                 pending.setdefault(grade, []).append((key, manual_id))
             if not pending:
                 continue
+            if progress is not None:
+                progress(f"Ищем сделки · школа {index} из {len(report.schools)}…")
             if self._scan_page is None:
                 query = urlencode({"skip_filter": "Y", "term": school_code})
                 self.navigate(f"/leads/list/pipeline/{self.pipeline_id}?{query}")
@@ -721,7 +725,13 @@ class BrowserCrm:
             searches.append((school_code, pending, found))
             if grades - found.keys():
                 missing_schools.add(school_code)
+            # Start reading the matches now. The fallback can still add candidates
+            # before we decide whether a class has a unique match.
+            for id_ in sorted(set().union(*found.values())):
+                read(id_)
 
+        if missing_schools and progress is not None:
+            progress("Ищем оставшиеся сделки по всей воронке…")
         fallback = self.pipeline_school_leads(missing_schools, mode) if missing_schools else {}
         for school_code, pending, found in searches:
             self.check_stop()

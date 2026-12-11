@@ -209,6 +209,7 @@ class Preview(QMainWindow, QtEditing):
         self.browser_connected = False
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.alias_pool = ThreadPoolExecutor(max_workers=1)
+        self.alias_refresh_future = None
         self.alias_dialog = None
         self.shown_alias_conflicts = set()
         self.imported.connect(self.finish_import, Qt.ConnectionType.QueuedConnection)
@@ -542,8 +543,12 @@ class Preview(QMainWindow, QtEditing):
 
     def refresh_cloud_aliases(self):
         if self.crm_refresh is None:
-            future = self.alias_pool.submit(self.alias_sync.refresh)
-            future.add_done_callback(self.alias_refresh_finished.emit)
+            self.queue_alias_refresh().add_done_callback(self.alias_refresh_finished.emit)
+
+    def queue_alias_refresh(self):
+        if self.alias_refresh_future is None or self.alias_refresh_future.done():
+            self.alias_refresh_future = self.alias_pool.submit(self.alias_sync.refresh)
+        return self.alias_refresh_future
 
     def finish_alias_refresh(self, future):
         if future.cancelled():
@@ -1098,21 +1103,26 @@ class Preview(QMainWindow, QtEditing):
         mappings = load_mappings(mode.data_path(self.crm_dir / "crm-mappings.json"))
         cache_path = mode.data_path(self.crm_dir / "crm-deal-cache.json")
         cached = load_mappings(cache_path)
-        self.set_crm_status("Обновляем карточки amoCRM… Вы можете продолжать сверку.")
+        self.set_crm_status("Подключаемся к amoCRM…")
         self.update_actions()
+        alias_refresh = self.queue_alias_refresh()
 
         def load():
             if cancel.is_set():
                 raise CrmRefreshCancelled()
-            shared = self.alias_sync.refresh()
+            has_payments = bool(report and report.count)
+            self.browser.open(keep_view=has_payments, startup_cancel=cancel)
+            if not alias_refresh.done():
+                self.crm_startup_status.emit("Синхронизируем сокращения школ…")
+            shared = alias_refresh.result()
             if cancel.is_set():
                 raise CrmRefreshCancelled()
-            self.browser.open(keep_view=bool(report and report.count), startup_cancel=cancel)
-            if report is None or not report.count:
+            if not has_payments:
                 return None, shared
-            self.crm_startup_status.emit("Обновляем карточки amoCRM… Вы можете продолжать сверку.")
+            self.crm_startup_status.emit("Ищем сделки по школам…")
             with self.browser.background_search(cancel, self.service_deal_request):
-                snapshot = self.browser.search(report, mappings, shared.aliases, cached_deals=cached, refresh=full_search)
+                snapshot = self.browser.search(report, mappings, shared.aliases, cached_deals=cached,
+                                               refresh=full_search, progress=self.crm_startup_status.emit)
             if cancel.is_set():
                 raise CrmRefreshCancelled()
             snapshot.as_crm()

@@ -337,6 +337,7 @@ class BrowserCrmTest(unittest.TestCase):
         first = self.target
         second = lead(2, "НГ 1б центр 10-сп2")
         headers = []
+        requests = []
         with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
             crm.context = browser.new_context()
 
@@ -348,7 +349,10 @@ class BrowserCrmTest(unittest.TestCase):
                     term = query.get("query", [None])[0]
                     page = int(query["page"][0])
                     headers.append((term, page, filters))
-                    if term:
+                    requests.append(("lookup", term))
+                    if term == "1101":
+                        route.fulfill(json={"_embedded": {"leads": [first]}})
+                    elif term:
                         route.fulfill(status=204)
                     elif page == 1:
                         route.fulfill(json={"_embedded": {"leads": [first, lead(3, "НГ 1б центр 10", pipeline=8)]},
@@ -358,6 +362,7 @@ class BrowserCrmTest(unittest.TestCase):
                     else:
                         route.fulfill(json={"_embedded": {"leads": [second, lead(4, "НГ 1б центр 10", tagged=False)]}})
                 elif url.path in ("/api/v4/leads/1", "/api/v4/leads/2"):
+                    requests.append(("read", url.path.rsplit("/", 1)[-1]))
                     route.fulfill(json=first if url.path.endswith("1") else second)
                 elif url.path.startswith("/api/"):
                     route.fulfill(status=204)
@@ -375,6 +380,8 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual((), snapshot.issues)
         self.assertEqual([("1101", 1, ["7"]), ("центр 10", 1, ["7"]),
                           (None, 1, ["7"]), (None, 2, ["7"]), (None, 2, ["7"])], headers)
+        self.assertEqual(requests[:3], [("lookup", "1101"), ("read", "1"), ("lookup", "центр 10")])
+        self.assertEqual(requests.count(("read", "1")), 1)
 
     def test_existing_note_prefills_editor_without_saving(self):
         order = Note("10", "Список\n1. Иванов Иван\n2. Петров Пётр", 1)

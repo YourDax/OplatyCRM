@@ -313,6 +313,29 @@ class QtMigrationTests(unittest.TestCase):
             self.wait_for(window.crm_button)
             self.assertTrue(search.call_args.kwargs["refresh"])
 
+    def test_crm_opens_browser_during_school_alias_refresh(self):
+        window = self.window
+        refresh_started = Event()
+        browser_opened = Event()
+
+        def refresh():
+            refresh_started.set()
+            self.assertTrue(browser_opened.wait(2))
+            return window.alias_sync.view()
+
+        def open_browser(**_kwargs):
+            self.assertTrue(refresh_started.wait(2))
+            browser_opened.set()
+
+        with patch.object(window.alias_sync, "refresh", side_effect=refresh) as sync, patch.object(
+            window.browser, "open", side_effect=open_browser
+        ), patch.object(window.browser, "search", return_value=CrmSnapshot(())) as search:
+            window.queue_alias_refresh()
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+            sync.assert_called_once()
+            search.assert_called_once()
+
     def test_manual_roster_can_be_pasted_and_edited(self):
         window = self.window
         card = Card("1", "НГ 1б 1002", ())
