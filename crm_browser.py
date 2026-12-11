@@ -544,6 +544,9 @@ class BrowserCrm:
 
     def matching_lead(self, id_, mode):
         lead = self.request(f"/api/v4/leads/{id_}")
+        return self.validate_lead(lead, id_, mode)
+
+    def validate_lead(self, lead, id_, mode):
         if self.allowed(lead, mode) and str(lead.get("id")) == id_:
             return lead
         rule = ("без префикса «НГ»" if mode is PaymentMode.VIGNETTES else "с префиксом и тегом «НГ»")
@@ -561,16 +564,19 @@ class BrowserCrm:
                 self.navigate(f"/leads/detail/{id_}")
         if card_id(self.page.url, self.origin) != id_:
             raise CrmError("amoCRM не открыла выбранную карточку.")
-        lead = self.matching_lead(id_, mode)
         notes_path = f"/api/v4/leads/{id_}/notes"
         tasks_path = "/api/v4/tasks"
         task_filters = {"filter[entity_type]": "leads", "filter[entity_id]": id_}
         notes_page = task_page = None
         if scanning:
-            notes_page, task_page = self.request_many((
+            lead_response, notes_page, task_page = self.request_many((
+                f"/api/v4/leads/{id_}",
                 self.page_path(notes_path, 1, {}),
                 self.page_path(tasks_path, 1, task_filters),
             ))
+            lead = self.validate_lead(self.response_data(lead_response), id_, mode)
+        else:
+            lead = self.matching_lead(id_, mode)
         notes = self.read_notes(id_, first_response=notes_page)
         grade = deal_key(lead["name"])[1]
         tasks = self.pages(tasks_path, "tasks", first_response=task_page, **task_filters)
@@ -620,30 +626,32 @@ class BrowserCrm:
         load_more = feed.locator(".js-feed-load-more:visible").first
         while True:
             self.check_stop()
-            tasks = feed.locator(FEED_TASKS).evaluate_all("""elements => elements.map(task => {
-                const description = task.querySelector('.feed-note__task-text');
-                const result = task.querySelector('.feed-note__task-result');
-                return description || result
-                    ? [description?.innerHTML || '', result?.innerHTML || '']
-                    : [task.querySelector('.feed-note__body')?.innerHTML || '', ''];
-            })""")
+            tasks, messages, count = feed.evaluate("""(feed, [taskSelector, messageSelector]) => {
+                const tasks = Array.from(feed.querySelectorAll(taskSelector), task => {
+                    const description = task.querySelector('.feed-note__task-text');
+                    const result = task.querySelector('.feed-note__task-result');
+                    return description || result
+                        ? [description?.innerHTML || '', result?.innerHTML || '']
+                        : [task.querySelector('.feed-note__body')?.innerHTML || '', ''];
+                });
+                const messages = [...feed.querySelectorAll(messageSelector)]
+                    .filter(element => element.getClientRects().length)
+                    .map(element => {
+                        const paragraphs = [...element.querySelectorAll('.feed-note__message_paragraph')];
+                        return paragraphs.length ? paragraphs.map(p => p.innerHTML).join('<br>') : element.innerHTML;
+                    });
+                return [tasks, messages, feed.querySelectorAll('.feed-note-wrapper').length];
+            }""", (FEED_TASKS, FEED_MESSAGES))
             for description, result in map(tuple, tasks):
                 if (description, result) not in seen_tasks:
                     seen_tasks.add((description, result))
                     lists.update(task_roster_blocks(description, result, grade))
-            messages = feed.locator(FEED_MESSAGES).evaluate_all("""elements => elements
-                .filter(element => element.getClientRects().length)
-                .map(element => {
-                    const paragraphs = [...element.querySelectorAll('.feed-note__message_paragraph')];
-                    return paragraphs.length ? paragraphs.map(p => p.innerHTML).join('<br>') : element.innerHTML;
-                })""")
             for message in messages:
                 if message not in seen_messages:
                     seen_messages.add(message)
                     lists.update(roster_blocks(message, grade))
             if not load_more.count():
                 return lists
-            count = feed.locator(".feed-note-wrapper").count()
             load_more.click(timeout=5000)
             self.page.wait_for_function("""count => {
                 const feed = document.querySelector('.js-card-feed, .card-holder__feed');

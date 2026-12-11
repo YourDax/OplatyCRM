@@ -582,7 +582,7 @@ class BrowserCrmTest(unittest.TestCase):
             self.assertIs(crm.page, viewer)
             self.assertEqual(crm.context.pages, [viewer])
 
-    def test_background_card_reads_notes_and_tasks_in_parallel_and_paginates(self):
+    def test_background_card_reads_lead_notes_and_tasks_in_parallel_and_paginates(self):
         crm = BrowserCrm(Path("unused"), origin="https://crm.test")
         crm.pipeline_id = "7"
         with sync_playwright() as playwright, self.open_fixture_browser(playwright) as browser:
@@ -596,13 +596,13 @@ class BrowserCrmTest(unittest.TestCase):
                 window.fetch = async path => {
                     const url = new URL(path, location.origin);
                     requests.push(url.pathname + url.searchParams.get('page'));
-                    if (url.pathname === '/api/v4/leads/1')
-                        return Response.json({id: 1, pipeline_id: 7, name: 'НГ 1б 1101',
-                                              _embedded: {tags: [{name: 'НГ'}]}});
                     const page = url.searchParams.get('page');
                     peak = Math.max(peak, ++inFlight);
                     await new Promise(resolve => setTimeout(resolve, 50));
                     --inFlight;
+                    if (url.pathname === '/api/v4/leads/1')
+                        return Response.json({id: 1, pipeline_id: 7, name: 'НГ 1б 1101',
+                                              _embedded: {tags: [{name: 'НГ'}]}});
                     if (url.pathname.endsWith('/notes'))
                         return Response.json({_embedded: {notes: page === '1' ? [] : [
                             {id: 10, entity_id: 1, note_type: 'common', params: {text: 'Долг: нет'}}
@@ -617,7 +617,7 @@ class BrowserCrmTest(unittest.TestCase):
             with crm.background_search(Event(), lambda: None):
                 optimized = crm.read_card("1")
                 self.assertEqual(optimized, baseline)
-                self.assertEqual(crm.page.evaluate("peak"), 2)
+                self.assertEqual(crm.page.evaluate("peak"), 3)
                 self.assertCountEqual(crm.page.evaluate("requests"), [
                     "/api/v4/leads/1null", "/api/v4/leads/1/notes1", "/api/v4/tasks1", "/api/v4/leads/1/notes2",
                 ])
