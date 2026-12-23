@@ -4,6 +4,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from given_names import ALIASES
+
 
 WORD = r"[^\W\d_]+"
 NAME_WORD = rf"{WORD}(?:[-']{WORD})*"
@@ -25,15 +27,8 @@ ADULT = re.compile(r"\b(?:мама|папа|родитель|плательщи�
 EMAIL = re.compile(r"[^\s,;()]+@[^\s,;()]+")
 NUMBER = re.compile(r"(?<!\w)\+?\d+(?:[\s().-]*\d+)*(?:[a-zа-я](?!\w))?")
 JOIN = re.compile(r"(?<=\w{2})\s+и\s+(?=\w{2})|[+&/]")
-ALIASES = {
-    "саша": ("александр", "александра"), "женя": ("евгений", "евгения"), "валя": ("валентин", "валентина"),
-    "варя": ("варвара",), "настя": ("анастасия",), "маша": ("мария",), "катя": ("екатерина",),
-    "даша": ("дарья",), "соня": ("софья", "софия"), "вика": ("виктория",), "полина": ("поля",),
-    "лиза": ("елизавета",), "таня": ("татьяна",), "аля": ("алина", "александра", "алевтина"),
-    "дима": ("дмитрий",), "миша": ("михаил",), "ваня": ("иван",), "петя": ("петр",),
-    "леша": ("алексей",), "артемка": ("артем",), "даня": ("даниил", "данил", "данила"),
-    "костя": ("константин",), "сережа": ("сергей",), "федя": ("федор",), "коля": ("николай",),
-}
+GIVEN_NAMES = set(ALIASES).union(*ALIASES.values())
+EDGE_MARKS = " \t\r\n.,;:!?+＋-–—*✓✔✅"
 SURNAME_ENDINGS = (
     ("овой", "ова"), ("евой", "ева"), ("иной", "ина"), ("ыной", "ына"),
     ("скую", "ская"), ("ской", "ская"), ("цкую", "цкая"), ("цкой", "цкая"),
@@ -74,7 +69,7 @@ def payment_tokens(raw: str) -> tuple[tuple[str, ...], bool]:
     if len(children) == 1:
         text = ADULT.split(text[children[0].end():], maxsplit=1)[0].strip(" ,;\r\n")
     text = LABEL.sub(" ", EMAIL.sub(" ", text))
-    text = NUMBER.sub(" ", text).strip()
+    text = NUMBER.sub(" ", text).strip(EDGE_MARKS)
     tokens = name_tokens(text)
     joined = bool(JOIN.search(text)) or sum(len(name_tokens(part)) >= 2 for part in re.split(r"[,;\n]", text)) > 1
     return tokens, len(children) > 1 or joined or len(tokens) > 3
@@ -110,12 +105,31 @@ def one_typo(left: str, right: str) -> bool:
     return False
 
 
+def name_alias(left: str, right: str) -> bool:
+    # Direct pairs only. A shared nickname does not make two full names equivalent.
+    return right in ALIASES.get(left, ()) or left in ALIASES.get(right, ())
+
+
+def matches_given_name(entered: tuple[str, ...], roster: tuple[str, ...]) -> bool:
+    if len(entered) != 2 or len(roster) != 2:
+        return False
+    surname, given = roster
+    # CRM normally puts the surname first. Allow a clearly reversed entry too.
+    if surname in GIVEN_NAMES and given not in GIVEN_NAMES:
+        surname, given = given, surname
+    if len(surname) < 2:
+        return False
+    first, second = entered
+    return ((first == surname and name_alias(given, second))
+            or (second == surname and name_alias(given, first)))
+
+
 def variants(left: str, right: str) -> str:
     if left == right:
         return "точно"
     if min(len(left), len(right)) == 1 and left[0] == right[0]:
         return "инициал"
-    if right in ALIASES.get(left, ()) or left in ALIASES.get(right, ()):
+    if name_alias(left, right):
         return "вариант имени"
     if romanize(left) == romanize(right):
         return "транслитерация"
@@ -148,6 +162,10 @@ def score_person(payer: tuple[str, ...], person: tuple[str, ...]) -> tuple[int, 
         if patronymic and expected_patronymic and patronymic != expected_patronymic:
             return 75, "Имя и фамилия совпали, отчества различаются"
         return 100, "Имя и фамилия совпали"
+    if matches_given_name(entered, roster):
+        if patronymic and expected_patronymic and patronymic != expected_patronymic:
+            return 75, "Фамилия и вариант имени совпали, отчества различаются"
+        return 95, "Фамилия совпала, имя указано в другой форме"
     if len(entered) == len(roster) == 3 and sorted(entered) == sorted(roster):
         return 100, "Все три части ФИО совпали"
     if len(roster) == 2:
@@ -195,10 +213,27 @@ def match_names(raw: str, people: tuple[str, ...], order_people: tuple[str, ...]
     extra_candidate = top == 100 and not patronymic and any(
         score >= 90 and remaining.intersection(roster_tokens(other)) for score, other, _ in scored[1:]
     )
-    if tied or same_surname or conflicting_single or extra_candidate:
+    alias_conflict = top >= 95 and any(score == 95 or (top == 95 and score == 90)
+                                       for score, _, _ in scored[1:])
+    if top == 95:
+        # Either list may use the short form. Check both spellings against the order.
+        roster, _ = split_patronymic(tokens)
+        possible = 0
+        for other in order_people:
+            parts, _ = split_patronymic(roster_tokens(other))
+            if len(parts) != 2:
+                continue
+            matches = [sorted(parts) == sorted(name) or matches_given_name(name, parts)
+                       for name in (entered, roster)]
+            if any(matches):
+                possible += 1
+                if possible > 1 or not all(matches):
+                    alias_conflict = True
+                    break
+    if tied or same_surname or conflicting_single or extra_candidate or alias_conflict:
         return NameMatch("", "Несколько возможных участников", "Однозначный выбор по ФИО невозможен")
     if top >= 90:
-        status = "Совпали имя и фамилия" if top == 100 else "Однозначная фамилия в списке"
+        status = "Совпали имя и фамилия" if top >= 95 else "Однозначная фамилия в списке"
         return NameMatch(person, status, reason)
     status = "Совпала одна часть ФИО" if top in (60, 65) else "Похожее ФИО — проверить"
     return NameMatch(person, status, reason)

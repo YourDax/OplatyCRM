@@ -9,7 +9,10 @@ from functools import cached_property
 from pathlib import Path
 
 from alias_cloud_protocol import normalize
-from name_matching import NAME_RE, match_names, name_tokens, normalize_name, payment_tokens, split_patronymic
+from name_matching import (
+    EDGE_MARKS, NAME_RE, match_names, matches_given_name, name_tokens, normalize_name,
+    payment_tokens, split_patronymic,
+)
 from payment_mode import PaymentMode
 from payments import DailyReport, Payment, clean
 
@@ -206,7 +209,8 @@ def recognized_person(text: str) -> bool:
 
 
 def roster_name(text: str) -> str:
-    name = PHOTO_COMMENT.sub("", text)
+    text = text.strip(EDGE_MARKS)
+    name = PHOTO_COMMENT.sub("", text).strip(EDGE_MARKS)
     return name if len(name.split()) >= 2 else text
 
 
@@ -350,7 +354,7 @@ def select_deal(payment: Payment, candidates: tuple[Deal, ...]) -> Deal | None:
             if not parts or len(parts[0]) < 2:
                 continue
             readable = True
-            if len(parts) >= 2 and sorted(parts) == sorted(payer):
+            if (len(parts) >= 2 and sorted(parts) == sorted(payer)) or matches_given_name(payer, parts):
                 full_matches.append(deal)
                 break
             # Rosters use surname first. Payment fields can be in either order.

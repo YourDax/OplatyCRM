@@ -18,6 +18,7 @@ class NameMatchingTests(unittest.TestCase):
             ("Фамилия: Тихонов; Имя: Иван; +7 (999) 123-45-67", ("Тихонов Иван",), "Тихонов Иван"),
             ("Плательщик: Орлова Елена; ФИО ребёнка: Орлов Иван", ("Орлов Иван", "Орлова Елена"), "Орлов Иван"),
             ("Ким Ли", ("Ли Ким",), "Ли Ким"),
+            ("Патрушева Варя", ("Патрушева Варвара",), "Патрушева Варвара"),
         )
         for payment, roster, expected in examples:
             with self.subTest(payment=payment):
@@ -25,10 +26,36 @@ class NameMatchingTests(unittest.TestCase):
                 self.assertIn(result.status, CONFIRMED_MATCHES)
                 self.assertEqual(result.person, expected)
 
+    def test_name_forms_in_both_directions(self):
+        for full, short in (("София", "Соня"), ("Софья", "Соня"), ("София", "Софья"),
+                            ("Анна", "Аня"), ("Роберт", "Боб"), ("Айгуль", "Гуля"),
+                            ("Рустам", "Рустик"), ("Алексей", "Лёша")):
+            for first, second in ((full, short), (short, full)):
+                with self.subTest(first=first, second=second):
+                    target = f"Ким {second}"
+                    result = match_names(f"{first} Ким ++ ✓", (target,), (target,))
+                    self.assertIn(result.status, CONFIRMED_MATCHES)
+                    self.assertEqual(result.person, target)
+
+    def test_alias_conflicts_require_review(self):
+        for payment, people, order in (
+            ("Ким Саша", ("Ким Александр", "Ким Александра"), ()),
+            ("Ким Саша", ("Ким Саша", "Ким Александр"), ()),
+            ("Ким Александр", ("Ким Саша",), ("Ким Александра",)),
+            ("Ким Саша", ("Ким Александр",), ("Ким Александр", "Ким Александра")),
+            ("Ким Александр", ("Ким Саша",), ("Ким Александр", "Ким Александра")),
+            ("Ким Александр", ("Ким Александра",), ()),
+            ("Ким София + Анна", ("Ким Соня",), ()),
+            ("Ким София Ивановна", ("Ким Соня Петровна",), ()),
+            ("Войнова Соня", ("Воинова Софья",), ()),
+            ("Соня Анна", ("Софья Анна",), ()),
+        ):
+            with self.subTest(payment=payment, people=people):
+                self.assertNotIn(match_names(payment, people, order).status, CONFIRMED_MATCHES)
+
     def test_uncertain_payments_require_review(self):
         examples = (
             ("Иванов И. И.", ("Иванов Иван Иванович",), "Иванов Иван Иванович"),
-            ("Патрушева Варя", ("Патрушева Варвара",), "Патрушева Варвара"),
             ("Швецова", ("Швецова Мария",), "Швецова Мария"),
             ("Иванов Пётр", ("Иванов Иван",), "Иванов Иван"),
             ("Иванов Иван Петрович", ("Иванов Иван Иванович",), "Иванов Иван Иванович"),

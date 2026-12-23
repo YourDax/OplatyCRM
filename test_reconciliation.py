@@ -81,6 +81,19 @@ class ReconciliationTests(unittest.TestCase):
                 manual = reconcile(report, crm, {mapping_key(self.payment): "100"}).rows[0]
                 self.assertEqual(manual.deal.deal_id, "100")
 
+    def test_short_name_and_trailing_marks_in_debt_and_payment(self):
+        for payer, debtor in (("Войнова Софья", "Войнова соня"),
+                              ("Войнова соня++", "Войнова София +"),
+                              ("Войнова Софья - +", "Войнова Соня+ ✓")):
+            with self.subTest(payer=payer, debtor=debtor):
+                crm = self.crm((100, "НГ 3г 1101", "3г\n1. Войнова София\n2. Ким Анна",
+                                f"Долг:\n1. {debtor}\n2. Ким Анна +"))
+                payment = Payment(SCHOOL, "3", "Г", payer, 1500, 1, "pay-1")
+                view = class_reconciliation(reconcile(report_for(payment), crm).rows)
+                self.assertEqual(view.credited, (debtor,))
+                self.assertEqual(view.debtors, ("Ким Анна +",))
+                self.assertFalse(view.warnings)
+
     def test_debt_takes_precedence_over_the_order_list(self):
         crm = self.crm(
             (100, "Автосделка: НГ 3г 1101-сп2", "работа, нг", "3г\n1. Иванов Иван\n2. Сидоров Сидор", "Долг:\n1. Сидоров Сидор"),
