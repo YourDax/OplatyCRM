@@ -21,7 +21,7 @@ from payment_mode import PaymentMode, load_tariffs
 from excel_report import AMBER, create_workbook
 import test_payments
 import updater
-from reconciliation import load_mappings, load_school_aliases, mapping_key
+from reconciliation import load_mappings, load_school_aliases, scoped_keys
 from test_alias_cloud_store import SharedJournal
 from test_payments import payment_row
 
@@ -109,7 +109,7 @@ class QtMigrationTests(unittest.TestCase):
         self.assertCountEqual([cell.data(Qt.ItemDataRole.ToolTipRole) for cell in date_cells],
                               ["01.12.2026", "03.12.2026"])
         key = window.progress_key(window.report.schools[0], window.report.schools[0].classes[0])
-        window.progress().set_marked(window.period, [key], True)
+        window.progress().set_marked(window.period, [key], True, {key: window.report.schools[0].classes[0]})
 
         window.yesterday.click()
         yesterday = date.today() - timedelta(days=1)
@@ -243,7 +243,112 @@ class QtMigrationTests(unittest.TestCase):
         buttons = dialog.findChild(QDialogButtonBox)
         buttons.button(QDialogButtonBox.StandardButton.Save).click()
 
-    def test_edit_export_restore_and_mark_progress(self):
+    def test_changed_payments_reopen_only_the_affected_class(self):
+        w = self.window
+        rows = [payment_row("a"), payment_row("b", класс="4")]
+        def load(data):
+            w.load_file(self.fixture.source(data))
+            self.wait_for(w.open_file)
+        load(rows)
+        w.toggle_progress(w.groups.index(0, 2))
+        load(rows[::-1])
+        self.assertEqual(len(w.marked), 2)
+        load(rows + [payment_row("c", Name="Петров Иван")])
+        self.assertEqual(len(w.marked), 1)
+        self.assertEqual(w.new_orders, {"c"})
+        self.assertEqual(w.report_for_crm(w.marked).count, 2)
+        w.set_filter("new")
+        self.assertEqual([p.order_id for p in w.payments.rows], ["c"])
+        self.assertEqual(w.payments.index(0, 3).data(), "Новая оплата")
+        w.set_filter("all")
+        load([payment_row("a", price=700), rows[1]])
+        self.assertEqual(w.new_orders, {"a"})
+
+    def test_reordered_export_without_order_numbers_and_duplicate(self):
+        w = self.window
+        headers = ("школа", "класс", "Класс_буква", "Name", "Сумма заказа", "Дата оплаты")
+        rows = [("Школа 1", "3", "А", name, 1400, test_payments.DAY)
+                for name in ("Иванов Иван", "Петров Пётр")]
+        def load(data):
+            w.load_file(self.fixture.source(data, headers=headers))
+            self.wait_for(w.open_file)
+        load(rows)
+        w.toggle_progress(w.groups.index(0, 2))
+        load(rows[::-1])
+        self.assertEqual(len(w.marked), 1)
+        load(rows + [rows[0]])
+        self.assertFalse(w.marked)
+        self.assertEqual(len(w.new_orders), 1)
+        w.toggle_progress(w.groups.index(0, 2))
+        load(rows)
+        self.assertFalse(w.marked)
+        self.assertEqual(len(w.changed_classes), 1)
+        self.assertFalse(w.new_orders)
+
+    def test_legacy_mark_requires_review_and_unknown_rows_are_not_skipped(self):
+        w = self.window
+        key = w.progress_key(*w.current_class)
+        w.progress().set_marked(w.period, [key], True)
+        w.refresh()
+        self.assertFalse(w.marked)
+        self.assertIn(key, w.changed_classes)
+        self.assertEqual(w.report_for_crm(w.marked).count, 1)
+
+    def test_filter_does_not_change_debt_and_undo_restores_removed_person(self):
+        w = self.window
+        w.load_file(self.fixture.source([payment_row("a"), payment_row("b", Name="Петров Пётр")]))
+        self.wait_for(w.open_file)
+        self.pick_class()
+        card = Card("2", "НГ 3а 1-сп2", (Note("10", "Долг:\nИванов Иван\nПетров Пётр\nОрлов Олег", 1),))
+        with patch.object(w.browser, "open"), patch.object(w.browser, "search", return_value=CrmSnapshot((card,))):
+            w.connect_crm()
+            self.wait_for(w.crm_button)
+        w.search.setText("петров")
+        w.apply_filters()
+        self.assertEqual(len(w.payments.rows), 1)
+        self.assertEqual(w.class_view.debtors, ("Орлов Олег",))
+        w.debt_table.setCurrentIndex(w.debt_model.index(0, 0))
+        w.remove_debtors()
+        self.assertEqual(w.class_view.debtors, ())
+        w.undo_button.click()
+        self.assertEqual(w.class_view.debtors, ("Орлов Олег",))
+        w.search.setText("zzz")
+        w.apply_filters()
+        self.assertFalse(w.write_debt_button.isEnabled())
+        self.assertFalse(w.payments.rows)
+
+    def test_session_and_auto_advance(self):
+        w = self.window
+        w.load_file(self.fixture.source([payment_row("a"), payment_row("b", класс="4")]))
+        self.wait_for(w.open_file)
+        self.pick_class()
+        w.confirm_class()
+        self.assertEqual(w.current_class[1].label, "4 А")
+        w.save_session()
+        reopened = Preview()
+        self.addCleanup(reopened.close)
+        self.addCleanup(reopened.shutdown)
+        reopened.resume_session()
+        self.wait_for(reopened.open_file)
+        self.assertEqual(reopened.current_class[1].label, "4 А")
+        self.assertEqual(len(reopened.marked), 1)
+
+    def test_large_period_switch_and_cached_local_edit(self):
+        w = self.window
+        w.load_file(self.fixture.source([payment_row(str(i)) for i in range(510)]))
+        self.wait_for(w.open_file)
+        w.set_period(test_payments.DAY, test_payments.DAY + timedelta(days=1))
+        self.wait_for(w.open_file)
+        self.assertEqual(w.report.count, 510)
+        self.pick_class()
+        w.payment_table.setCurrentIndex(w.payments.index(0, 0))
+        with patch("payment_controller.calculate_report", side_effect=AssertionError):
+            w.delete_payment()
+            self.assertEqual(w.report.count, 509)
+            w.undo_edit()
+            self.assertEqual(w.report.count, 510)
+
+    def test_edit_restore_and_mark_progress(self):
         window = self.window
         self.assertEqual(window.payments.rows[0].order_id, "qt-test")
         QTimer.singleShot(0, lambda: self.submit_editor(QLineEdit, ("Петров Пётр", "1600", "1")))
@@ -263,10 +368,7 @@ class QtMigrationTests(unittest.TestCase):
         window.toggle_progress(window.groups.index(0, 2, school))
         self.assertTrue(window.progress().marked(window.report.day))
         self.assertEqual(len(window.progress().recent_reports()), 1)
-        destination = self.path.with_name("report.xlsx")
-        with patch("qt_preview.QFileDialog.getSaveFileName", return_value=(str(destination), "")):
-            window.export_file()
-        self.assertTrue(destination.is_file())
+        self.assertFalse(hasattr(window, "export_file"))
 
     def test_crm_skips_saved_progress_and_uses_cache_on_first_pass(self):
         window = self.window
@@ -279,7 +381,7 @@ class QtMigrationTests(unittest.TestCase):
         self.wait_for(window.open_file)
         school, partial = window.report.schools
         marked = {window.progress_key(school, school.classes[0]), window.progress_key(partial, partial.classes[0])}
-        window.progress().set_marked(window.report.day, marked, True)
+        window.progress().set_marked(window.report.day, marked, True, {window.progress_key(s, g): g for s in window.report.schools for g in s.classes})
         window.refresh()
         window.browser_connected = True
         orders = lambda report: [payment.order_id for school in report.schools
@@ -399,7 +501,7 @@ class QtMigrationTests(unittest.TestCase):
         window.paste_debt.click()
         self.assertEqual(window.class_view.debtors, ("Петров Пётр", "Сидорова Анна"))
         self.assertEqual(window.debt_title.text(), "Должники после сверки · 2")
-        self.assertEqual(status(), "Проверить")
+        self.assertEqual(status(), "Не найден")
         self.assertTrue(window.payments.index(0, 3).data(Qt.ItemDataRole.ToolTipRole))
         self.assertIsNotNone(window.payments.index(0, 0).data(Qt.ItemDataRole.BackgroundRole))
         self.assertIsNone(window.debt_model.index(0, 0).data(Qt.ItemDataRole.BackgroundRole))
@@ -499,6 +601,12 @@ class QtMigrationTests(unittest.TestCase):
         picker.setCurrentIndex(0)
         self.assertEqual(len(window.payments.rows), 2)
         self.assertIsNone(window.selected_crm_card())
+        picker.setCurrentIndex(picker.findData("1"))
+        window.search.setText("Петров")
+        window.apply_filters()
+        self.assertEqual([p.order_id for p in window.payments.rows], ["b"])
+        self.assertIsNone(window.selected_crm_card())
+        self.assertFalse(window.write_debt_button.isEnabled())
 
     def test_refresh_keeps_local_actions_and_opens_known_deal_before_completion(self):
         window = self.window
@@ -583,7 +691,7 @@ class QtMigrationTests(unittest.TestCase):
             QTimer.singleShot(0, lambda: press_and_close("Выбрать карточку…"))
             window.compare_button.click()
         payment = window.comparison.rows[0].payment
-        self.assertEqual(load_mappings(window.mapping_path())[mapping_key(payment)], "2")
+        self.assertEqual(load_mappings(window.mapping_path())[scoped_keys(payment)[0]], "2")
         with patch("qt_preview.QInputDialog.getItem", return_value=("Сидорова Анна", True)):
             QTimer.singleShot(0, lambda: press_and_close("Подтвердить имя…"))
             window.compare_button.click()
@@ -798,7 +906,7 @@ class QtMigrationTests(unittest.TestCase):
         statuses = dict(window.payments.statuses)
         reviews = dict(window.payments.reviews)
         status_cell = window.payments.index(0, 3)
-        self.assertEqual(status_cell.data(), "Совпали имя и фамилия")
+        self.assertEqual(status_cell.data(), "Зачтено")
         self.assertIsNone(status_cell.data(Qt.ItemDataRole.BackgroundRole))
         with patch.object(window.browser, "show_known_card") as open_card:
             window.open_deal.click()
@@ -815,7 +923,7 @@ class QtMigrationTests(unittest.TestCase):
             self.assertEqual("Примечание «Долг» обновлено.", window.statusBar().currentMessage())
         self.assertEqual(statuses, window.payments.statuses)
         self.assertEqual(reviews, window.payments.reviews)
-        self.assertEqual(status_cell.data(), "Совпали имя и фамилия")
+        self.assertEqual(status_cell.data(), "Зачтено")
         self.assertIsNone(status_cell.data(Qt.ItemDataRole.BackgroundRole))
 
         # A local recalculation must still use the roster that produced the saved debt.

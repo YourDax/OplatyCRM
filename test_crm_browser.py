@@ -320,6 +320,24 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(["щ_24"], parse_qs(urlsplit(crm.navigated[0]).query)["term"])
         self.assertEqual("1", reconcile(report, snapshot.as_crm(), school_aliases=aliases).rows[0].deal.deal_id)
 
+    def test_scoped_mapping_preserves_other_branch_and_overrides_class(self):
+        from reconciliation import scoped_keys
+        other = replace(self.payment, order_id="other", name="Петров Пётр")
+        repeat = replace(self.payment, order_id="repeat")
+        group = ClassPayments("1б", (self.payment, repeat, other))
+        report = replace(self.report, schools=(SchoolPayments(self.payment.school, (group,)),))
+        order, person, entire = scoped_keys(self.payment)
+        crm = FixtureCrm([self.target, lead(2, "НГ 1б 1101-сп2")])
+        mappings = {order: "2", person: "1", entire: "2"}
+        snapshot = crm.search(report, mappings).as_crm()
+        result = reconcile(report, snapshot, mappings, require_saved_mapping=True)
+        self.assertEqual([row.deal.deal_id for row in result.rows], ["2", "1", "2"])
+        snapshot = crm.search(report, {order: "2"}, cached_deals={entire: "1"}).as_crm()
+        self.assertEqual({deal.deal_id for deal in snapshot.deals}, {"1", "2"})
+        result = reconcile(report, snapshot, {order: "2"}, require_saved_mapping=True)
+        self.assertEqual(result.rows[0].deal.deal_id, "2")
+        self.assertIsNone(result.rows[2].deal)
+
     def test_duplicates_require_choice_and_saved_mapping_does_not_fall_back(self):
         crm = FixtureCrm([self.target, lead(2, "НГ 1б 1101-сп2")])
         snapshot = crm.search(self.report, {}).as_crm()

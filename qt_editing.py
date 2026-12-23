@@ -76,6 +76,7 @@ class QtEditing:
             values = dict(name=person, amount=int(rubles), quantity=positions)
             if payment_date is not None:
                 values["day"] = payment_date.date().toPython()
+            self.checkpoint()
             if add:
                 values.setdefault("day", self.period.start)
                 base_school = next(item for item in self.base_report.schools if item.name == school.name)
@@ -98,12 +99,14 @@ class QtEditing:
         if self.current_class is None or payment is None:
             return
         _, group = self.current_class
+        self.checkpoint()
         self.payment_edits[self.payment_key()] = tuple(p for p in group.payments if p.order_id != payment.order_id)
         self.forget_confirmation(payment.order_id)
         self.refresh(preserve_crm=True)
 
     def reset_payments(self):
         if self.current_class is not None:
+            self.checkpoint()
             self.payment_edits.pop(self.payment_key(), None)
             self.refresh(preserve_crm=True)
 
@@ -153,19 +156,23 @@ class QtEditing:
                 if not parsed.people:
                     QMessageBox.warning(dialog, "Список на заказ", "Вставьте имена участников заказа.")
                     return
+                self.checkpoint()
                 self.roster_edits[edit_key] = parsed
             elif edit_section == "raw":
                 if not parsed.people and normalize(DEBT_HEADING.sub("", raw, count=1)).strip(" .") not in EMPTY_DEBT:
                     QMessageBox.warning(dialog, "Должники", "Вставьте имена должников или напишите «Долг: нет».")
                     return
+                self.checkpoint()
                 self.roster_edits[edit_key] = parsed
             else:
                 credited = frozenset(normalize(person) for person in self.class_view.credited) if self.class_view else frozenset()
+                self.checkpoint()
                 self.roster_edits[edit_key] = parsed.people, credited
             clear_result()
             dialog.accept()
 
         def restore():
+            self.checkpoint()
             self.roster_edits.pop(edit_key, None)
             clear_result()
             dialog.accept()
@@ -180,9 +187,8 @@ class QtEditing:
 
     def refresh_roster_view(self):
         self.recompute_crm()
-        self.saved = None
-        self.open_report_button.setEnabled(False)
-        self.select_group(self.schools.currentIndex(), None)
+        self.rebuild_flags()
+        self.apply_filters()
 
     def apply_roster_edits(self, deal, key):
         order = self.roster_edits.get((key, "order"))
@@ -197,10 +203,10 @@ class QtEditing:
             deal = replace(deal, source="Долг", people=raw.people, list_issue=issue)
         return deal
 
-    def class_result(self, group, matched_rows):
+    def class_result(self, group, matched_rows, *, local_key=None):
         deals = {row.deal.deal_id for row in matched_rows if row.deal is not None}
         deal = next((row.deal for row in matched_rows if row.deal is not None), None) if len(deals) == 1 else None
-        key = self.list_key(deal)
+        key = local_key or self.list_key(deal)
         if deal is None and any((key, section) in self.roster_edits for section in ("order", "raw")):
             deal = self.apply_roster_edits(Deal("", group.label, "", class_key(group.label), "", ()), key)
             matched_rows = tuple(match_payment(payment, (deal,)) for payment in group.payments)
@@ -222,5 +228,6 @@ class QtEditing:
         if deleted:
             names = tuple(person for index, person in enumerate(self.class_view.debtors) if index not in deleted)
             credited = frozenset(normalize(person) for person in self.class_view.credited)
+            self.checkpoint()
             self.roster_edits[self.list_key(self.class_view.deal), "result"] = names, credited
             self.refresh_roster_view()

@@ -80,6 +80,20 @@ def mapping_key(payment: Payment) -> str:
     return roster_key(payment.school, " ".join((payment.grade, payment.letter)).strip())
 
 
+def scoped_keys(payment):
+    base = mapping_key(payment)
+    person = [base, normalize(payment.name)]
+    # Synthetic order numbers are reused across exports. Bind these to the row contents too.
+    order = [base, payment.order_id]
+    if payment.payment_date_export:
+        order.extend([normalize(payment.name), str(payment.day), payment.amount])
+    return ("payment:" + json.dumps(order), "person:" + json.dumps(person), base)
+
+
+def mapped_card(payment, mappings):
+    return next((mappings[k] for k in scoped_keys(payment) if k in mappings), None)
+
+
 def _read_mapping_file(path: Path) -> dict[str, object]:
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
@@ -274,7 +288,8 @@ def pick_lists(notes: list[str], grade: str) -> tuple[str, tuple[str, ...], str,
 
 
 def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None = None,
-              *, require_saved_mapping: bool = False, school_aliases: dict[str, str] | None = None) -> Reconciliation:
+              *, require_saved_mapping: bool = False, school_aliases: dict[str, str] | None = None,
+              previous=None) -> Reconciliation:
     mappings = mappings or {}
     by_id = {deal.deal_id: deal for deal in crm.deals}
     by_school = defaultdict(lambda: defaultdict(list))
@@ -296,7 +311,7 @@ def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None
             grade = class_key(group.label)
             possible = tuple(school_deals.get(grade, ())) if code and grade else ()
             for payment in group.payments:
-                mapped = mappings.get(mapping_key(payment))
+                mapped = mapped_card(payment, mappings) if mappings else None
                 if mapped in by_id:
                     candidates = (by_id[mapped],)
                 elif mapped and require_saved_mapping:
@@ -305,7 +320,14 @@ def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None
                     continue
                 else:
                     candidates = possible
-                rows.append(match_payment(payment, candidates))
+                cached = previous.get(payment.order_id) if previous else None
+                if (cached and cached[0] == payment and cached[1] == candidates):
+                    match = cached[2]
+                else:
+                    match = match_payment(payment, candidates)
+                if previous is not None:
+                    previous[payment.order_id] = (payment, candidates, match)
+                rows.append(match)
     return Reconciliation(tuple(rows), crm.issues, len(crm.deals))
 
 

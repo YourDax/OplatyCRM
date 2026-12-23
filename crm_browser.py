@@ -18,7 +18,7 @@ from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_block
 from payment_mode import PaymentMode
 from reconciliation import (
     DEBT, CrmFile, Deal, DealIssue, class_key, deal_key, has_new_year_prefix,
-    normalize, payment_school_code, pick_lists, roster_key,
+    normalize, payment_school_code, pick_lists, roster_key, scoped_keys,
 )
 
 
@@ -695,6 +695,12 @@ class BrowserCrm:
             for group in school.classes:
                 grade = class_key(group.label)
                 key = roster_key(school.name, group.label)
+                scoped = {mappings[k] for payment in group.payments
+                          for k in scoped_keys(payment)[:2] if k in mappings} if mappings else set()
+                for id_ in sorted(scoped):
+                    manual_ids.add(id_)
+                    if card := read(id_):
+                        cards[card.id] = card
                 manual_id = mappings.get(key)
                 if manual_id:
                     manual_ids.add(manual_id)
@@ -703,7 +709,7 @@ class BrowserCrm:
                         continue
                 if not school_code or not grade:
                     continue
-                if not manual_id and not refresh and (id_ := cached_deals.get(key)):
+                if not scoped and not manual_id and not refresh and (id_ := cached_deals.get(key)):
                     card = read(id_) if re.fullmatch(r"[0-9]+", id_) else None
                     if card and deal_key(card.title, school_code) == (school_code, grade):
                         cards[card.id] = card
