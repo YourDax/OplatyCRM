@@ -53,6 +53,34 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(aliases, load_mappings(path))
         self.assertEqual("щ_24", payment_school_code(school, aliases))
 
+    def test_branch_by_surname_uses_order_but_only_credits_verified_debt(self):
+        crm = self.crm(
+            (100, "НГ 2а Щ_04-сп1", "2а\n1. Петров Иван"),
+            (200, "НГ 2а Щ_04-сп2", "2а\n1. Семёнов Пётр\n2. Иванов Иван", "Долг: Семёнов Пётр"),
+        )
+        def find(name):
+            payment = Payment(SCHOOL, "2", "А", name, 1400, 1, "pay-2")
+            return reconcile(report_for(payment), crm, school_aliases={normalize(SCHOOL): "Щ_04"}).rows[0]
+
+        for name in ("Семенов", "Иван Семенов", "Иванов Иван"):
+            row = find(name)
+            self.assertEqual(row.deal.deal_id, "200")
+            self.assertFalse(class_reconciliation((row,)).credited)
+        self.assertIsNone(find("Иван").deal)
+        self.assertIsNone(find("Сидоров Иван").deal)
+        self.assertIsNone(find("Семенов Пётр и Петров Иван").deal)
+
+    def test_branch_namesakes_and_unreadable_roster(self):
+        for other, expected in (("Иванов Пётр", "200"), ("Иванов Иван", None), ("", None)):
+            with self.subTest(other=other):
+                crm = self.crm((100, "НГ 3г 1101-сп1", f"3г\n1. {other}"),
+                               (200, "НГ 3г 1101-сп2", "3г\n1. Иванов Иван"))
+                report = report_for(self.payment)
+                row = reconcile(report, crm).rows[0]
+                self.assertEqual(row.deal and row.deal.deal_id, expected)
+                manual = reconcile(report, crm, {mapping_key(self.payment): "100"}).rows[0]
+                self.assertEqual(manual.deal.deal_id, "100")
+
     def test_debt_takes_precedence_over_the_order_list(self):
         crm = self.crm(
             (100, "Автосделка: НГ 3г 1101-сп2", "работа, нг", "3г\n1. Иванов Иван\n2. Сидоров Сидор", "Долг:\n1. Сидоров Сидор"),

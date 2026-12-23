@@ -459,6 +459,47 @@ class QtMigrationTests(unittest.TestCase):
         self.assertEqual(index.data(role), Qt.CheckState.Unchecked.value)
         self.assertFalse(window.progress().marked(window.report.day))
 
+    def test_only_matching_branch_opens(self):
+        window = self.window
+        snapshot = CrmSnapshot((
+            Card("1", "НГ 1б 1002-сп1", (Note("10", "Долг: Петров Иван", 1),)),
+            Card("2", "НГ 1б 1002-сп2", (Note("20", "Долг: Иванов Иван", 1),)),
+        ))
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=snapshot):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        self.assertTrue(window.branch_picker.isHidden())
+        self.assertEqual(window.class_view.credited, ("Иванов Иван",))
+        with patch.object(window.browser, "show_known_card") as show:
+            window.open_deal.click()
+            self.wait_for(window.open_deal)
+            show.assert_called_once_with("2")
+
+    def test_same_class_in_two_branches_keeps_debts_separate(self):
+        window = self.window
+        window.load_file(self.fixture.source([payment_row("a"), payment_row("b", Name="Петров Пётр")]))
+        self.wait_for(window.open_file)
+        self.pick_class()
+        snapshot = CrmSnapshot((
+            Card("1", "НГ 3а 1-сп1", (Note("10", "Долг:\n1. Иванов Иван\n2. Сидоров Илья", 1),)),
+            Card("2", "НГ 3а 1-сп2", (Note("20", "Долг:\n1. Петров Пётр\n2. Смирнов Глеб", 1),)),
+        ))
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=snapshot):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        picker = window.branch_picker
+        self.assertEqual(picker.count(), 3)
+        self.assertFalse(window.write_debt_button.isEnabled())
+        for id_, debtor in (("2", "Смирнов Глеб"), ("1", "Сидоров Илья")):
+            picker.setCurrentIndex(picker.findData(id_))
+            self.assertEqual(window.selected_crm_card().id, id_)
+            self.assertEqual(window.class_view.debtors, (debtor,))
+            self.assertEqual(len(window.payments.rows), 1)
+            self.assertTrue(window.open_deal.isEnabled())
+        picker.setCurrentIndex(0)
+        self.assertEqual(len(window.payments.rows), 2)
+        self.assertIsNone(window.selected_crm_card())
+
     def test_refresh_keeps_local_actions_and_opens_known_deal_before_completion(self):
         window = self.window
         previous = CrmSnapshot((Card("1", "НГ 1б 1002", (Note("10", "Долг: нет", 1),)),))

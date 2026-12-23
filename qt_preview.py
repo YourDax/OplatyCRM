@@ -438,6 +438,11 @@ class Preview(QMainWindow, QtEditing):
         self.class_actions = ActionRow(self.open_deal, self.write_debt_button)
         class_header.addWidget(self.class_actions)
         workspace_layout.addLayout(class_header)
+        self.branch_picker = QComboBox()
+        self.branch_picker.hide()
+        self.branch_picker.currentIndexChanged.connect(
+            lambda: self.select_group(self.schools.currentIndex(), None))
+        workspace_layout.addWidget(self.branch_picker)
         self.quick_alias_row = QWidget()
         quick_alias_layout = QHBoxLayout(self.quick_alias_row)
         quick_alias_layout.setContentsMargins(0, 0, 0, 4)
@@ -1285,7 +1290,7 @@ class Preview(QMainWindow, QtEditing):
             button.setEnabled(active and selected)
         self.payment_buttons[3].setEnabled(active and self.payment_key() in self.payment_edits)
         for button in (*self.roster_buttons, self.paste_order, self.paste_debt):
-            button.setEnabled(active)
+            button.setEnabled(active and (self.branch_picker.isHidden() or self.class_view is not None))
         can_copy = bool(self.class_view and self.class_view.can_copy)
         self.copy_debt.setEnabled(can_copy)
         self.copy_debt.setToolTip("Скопировать должников" if can_copy else "Вставьте или загрузите список должников выбранного класса.")
@@ -1988,9 +1993,26 @@ class Preview(QMainWindow, QtEditing):
         self.current_class = (index.parent().data(self.entry_role), group) if isinstance(group, ClassPayments) else None
         self.class_view = None
         matched_rows = tuple(matches[payment.order_id] for payment in rows if payment.order_id in matches)
+        deals = {row.deal.deal_id: row.deal for row in matched_rows if row.deal} if self.current_class else {}
+        picker = self.branch_picker
+        selected = picker.currentData()
+        picker.blockSignals(True)
+        picker.clear()
+        if len(deals) > 1:
+            picker.addItem("Все оплаты · выберите корпус для сверки долгов")
+            for deal in deals.values():
+                picker.addItem(f"{deal.title} · {deal.deal_id}", deal.deal_id)
+            if selected in deals:
+                picker.setCurrentIndex(picker.findData(selected))
+                matched_rows = tuple(row for row in matched_rows if row.deal and row.deal.deal_id == selected)
+                rows = tuple(row.payment for row in matched_rows)
+        picker.blockSignals(False)
+        picker.setVisible(len(deals) > 1)
+        combined = len(deals) > 1 and picker.currentData() is None
         reviews = {}
         if self.current_class is not None:
-            self.class_view, matched_rows = self.class_result(group, matched_rows)
+            if not combined:
+                self.class_view, matched_rows = self.class_result(group, matched_rows)
             reviews = (dict(self.class_view.payment_reviews) if self.class_view else
                        {row.payment.order_id: row.status for row in matched_rows})
         statuses = dict.fromkeys((payment.order_id for payment in rows), "Ожидает сверки")
@@ -2009,7 +2031,8 @@ class Preview(QMainWindow, QtEditing):
             self.debt_summary.setText("" if self.class_view.can_copy else "Список неполный")
         else:
             self.debt_title.setText("Должники после сверки")
-            self.debt_summary.setText("Список не найден" if self.current_class else "Выберите класс")
+            self.debt_summary.setText("Выберите корпус" if combined else
+                                      "Список не найден" if self.current_class else "Выберите класс")
         self.debt_summary.setVisible(bool(self.debt_summary.text()))
         if self.class_view:
             for person in self.class_view.debtors:
@@ -2030,7 +2053,7 @@ class Preview(QMainWindow, QtEditing):
             self.class_info.clear()
         else:
             self.class_title.setText(group.name if isinstance(group, SchoolPayments) else group.label)
-            self.class_info.setText(f"Оплат: {len(rows)}  ·  {money(group.total)}")
+            self.class_info.setText(f"Оплат: {len(rows)}  ·  {money(sum(row.amount for row in rows))}")
 
 
 def main():

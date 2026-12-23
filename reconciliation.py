@@ -9,7 +9,7 @@ from functools import cached_property
 from pathlib import Path
 
 from alias_cloud_protocol import normalize
-from name_matching import NAME_RE, match_names, normalize_name
+from name_matching import NAME_RE, match_names, name_tokens, normalize_name, payment_tokens, split_patronymic
 from payment_mode import PaymentMode
 from payments import DailyReport, Payment, clean
 
@@ -309,13 +309,46 @@ def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None
     return Reconciliation(tuple(rows), crm.issues, len(crm.deals))
 
 
+def select_deal(payment: Payment, candidates: tuple[Deal, ...]) -> Deal | None:
+    tokens, multiple = payment_tokens(payment.name)
+    if multiple or not tokens:
+        return None
+    payer, _ = split_patronymic(tokens)
+    full_matches = []
+    surname_matches = []
+    for deal in candidates:
+        # A child may already have been removed from the debt note.
+        found_surname = False
+        readable = False
+        for person in dict.fromkeys(deal.order_people + deal.people):
+            name = roster_name(person)
+            if not recognized_person(name):
+                continue
+            parts, _ = split_patronymic(name_tokens(name))
+            if not parts or len(parts[0]) < 2:
+                continue
+            readable = True
+            if len(parts) >= 2 and sorted(parts) == sorted(payer):
+                full_matches.append(deal)
+                break
+            # Rosters use surname first. Payment fields can be in either order.
+            if parts[0] in payer:
+                found_surname = True
+        if not readable:
+            return None
+        if found_surname:
+            surname_matches.append(deal)
+    matches = full_matches or surname_matches
+    return matches[0] if len(matches) == 1 else None
+
+
 def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> ReconciliationRow:
     if not candidates:
         return ReconciliationRow(payment, None, "", "Нужно сопоставить карточку")
-    if len(candidates) != 1:
+    deal = candidates[0] if len(candidates) == 1 else select_deal(payment, candidates)
+    if deal is None:
         return ReconciliationRow(payment, None, "", "Несколько карточек класса",
                                  ", ".join(deal.deal_id for deal in candidates), candidates)
-    deal = candidates[0]
     if deal.list_issue and not deal.people:
         return ReconciliationRow(payment, deal, "", deal.list_issue)
     people = tuple(person for person in deal.people if recognized_person(roster_name(person)))
@@ -331,7 +364,10 @@ def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> Reconciliat
 def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None = None,
                          *, mode: PaymentMode = PaymentMode.NEW_YEAR, tariffs=None) -> ClassReconciliation:
     if deal is None:
-        deal = next((row.deal for row in rows if row.deal), None)
+        deals = {row.deal.deal_id: row.deal for row in rows if row.deal}
+        if len(deals) > 1:
+            return ClassReconciliation(None, (), (), (), ("Выберите корпус для сверки долгов",), False)
+        deal = next(iter(deals.values()), None)
     if deal is None:
         warnings = tuple(dict.fromkeys(f"{row.payment.name} — {row.status}" for row in rows))
         warnings = warnings or ("Карточка класса отсутствует",)
@@ -347,6 +383,8 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
         exceptions.append(f"{row.payment.name} — {reason}")
 
     for row in rows:
+        if row.deal and row.deal.deal_id != deal.deal_id:
+            continue
         if row.status not in CONFIRMED_MATCHES:
             detail = f" ({row.detail})" if row.detail else ""
             needs_review(row, f"{row.status}{detail}")
