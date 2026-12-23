@@ -88,6 +88,11 @@ class Payment:
             self.quantity == 1 or (self.quantity is None and self.payment_date_export)
         )
 
+    def is_half_tariff(self, mode: PaymentMode = PaymentMode.NEW_YEAR, *, tariffs=None) -> bool:
+        return self.amount * 2 in (mode.tariffs if tariffs is None else tariffs) and (
+            self.quantity in (1, Decimal("0.5")) or (self.quantity is None and self.payment_date_export)
+        )
+
     def needs_tariff_review(self, tariffs: tuple[int, ...]) -> bool:
         return self.amount not in tariffs or (self.quantity or 0) > 1
 

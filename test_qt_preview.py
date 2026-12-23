@@ -527,6 +527,31 @@ class QtMigrationTests(unittest.TestCase):
         self.assertEqual(window.debt_title.text(), "Должники после сверки · 0")
         self.assertTrue(window.copy_debt.isEnabled())
 
+    def test_half_payment_is_removed_from_debt_but_highlighted(self):
+        window = self.window
+        school = {"школа": "Школа 1002", "класс": "1", "Класс_буква": "Б"}
+        self.fixture.source([
+            payment_row("half", price=700, **school),
+            payment_row("full", Name="Сидорова Анна", **school),
+        ])
+        window.load_file(self.path)
+        self.wait_for(window.open_file)
+        self.pick_class()
+        roster = "1. Иванов Иван\n2. Сидорова Анна\n3. Петров Пётр"
+        card = Card("1", "НГ 1б 1002", (Note("1", "Долг:\n" + roster, 1),))
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=CrmSnapshot((card,))):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        self.assertEqual(window.class_view.debtors, ("Петров Пётр",))
+        self.assertEqual(window.debt_title.text(), "Должники после сверки · 1")
+        for index, row in enumerate(window.payments.rows):
+            color = window.payments.index(index, 0).data(Qt.ItemDataRole.BackgroundRole)
+            status = window.payments.index(index, 3).data()
+            self.assertEqual(color is not None, row.order_id == "half")
+            self.assertTrue(status.endswith("Половина" if row.order_id == "half" else "Зачтено"))
+        window.copy_debt.click()
+        self.assertEqual(self.app.clipboard().text(), "Долг:\n1. Петров Пётр")
+
     def test_copy_manual_debt_after_processing_with_no_deal(self):
         window = self.window
         with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=CrmSnapshot(())):

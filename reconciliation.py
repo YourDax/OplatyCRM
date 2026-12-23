@@ -421,7 +421,8 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
         if row.status not in CONFIRMED_MATCHES:
             detail = f" ({row.detail})" if row.detail else ""
             needs_review(row, f"{row.status}{detail}")
-        elif not row.payment.is_single_tariff(mode, tariffs=tariffs):
+        elif not (row.payment.is_single_tariff(mode, tariffs=tariffs) or
+                  row.payment.is_half_tariff(mode, tariffs=tariffs)):
             needs_review(row, "сумма или состав заказа требуют проверки")
         elif row.matched_name:
             safe_matches[normalize(row.matched_name)].append(row)
@@ -432,6 +433,8 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
     for name, matches in safe_matches.items():
         if len(matches) == 1 and sum(normalize(person) == name for person in deal.people) == 1:
             credited_keys.add(name)
+            if matches[0].payment.is_half_tariff(mode, tariffs=tariffs):
+                needs_review(matches[0], "Оплачена половина тарифа")
         else:
             exceptions.append(f"{matches[0].matched_name} — несколько строк списка или оплат")
             reviews.extend((row.payment.order_id, "Несколько строк списка или оплат для одного участника")

@@ -1,12 +1,14 @@
 import tempfile
 import unittest
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
 from crm_browser import Card, CrmSnapshot, Note
 from excel_report import save_report
+from payment_mode import PaymentMode
 from payments import ClassPayments, DailyReport, Payment, SchoolPayments, read_payments
 from reconciliation import (
     DealIssue, class_reconciliation, load_mappings, load_school_aliases, mapping_key, normalize,
@@ -166,10 +168,23 @@ class ReconciliationTests(unittest.TestCase):
         view = class_reconciliation(reconcile(report, crm).rows)
         self.assertEqual(len(view.order_people), 4)
         self.assertEqual(view.deal.debt_notes, ("Долг:\n1. Иванов Иван\n2. Сидоров Сидор\n3. Петров Пётр",))
-        self.assertEqual(view.credited, ("Иванов Иван",))
-        self.assertEqual(view.debtors, ("Сидоров Сидор", "Петров Пётр"))
-        self.assertEqual(view.clipboard_text, "Долг:\n1. Сидоров Сидор\n2. Петров Пётр")
+        self.assertEqual(view.credited, ("Иванов Иван", "Сидоров Сидор"))
+        self.assertEqual(view.debtors, ("Петров Пётр",))
+        self.assertEqual(view.clipboard_text, "Долг:\n1. Петров Пётр")
+        self.assertEqual(dict(view.payment_reviews)["pay-2"], "Оплачена половина тарифа")
         self.assertEqual(len(view.warnings), 2)
+
+    def test_half_tariff_with_fractional_quantity_and_custom_tariffs(self):
+        crm = self.crm((100, "НГ 3г 1101-сп2", "3г\nИванов Иван", "Долг: Иванов Иван"))
+        for mode, tariffs, amount in ((PaymentMode.NEW_YEAR, None, 700),
+                                      (PaymentMode.VIGNETTES, None, 645),
+                                      (PaymentMode.NEW_YEAR, (1700,), 850)):
+            with self.subTest(mode=mode, tariffs=tariffs):
+                payment = Payment(SCHOOL, "3", "Г", "Иванов Иван", amount, Decimal("0.5"), "pay-half")
+                rows = reconcile(report_for(payment), crm).rows
+                view = class_reconciliation(rows, mode=mode, tariffs=tariffs)
+                self.assertEqual(view.clipboard_text, "Долг: нет")
+                self.assertEqual(dict(view.payment_reviews), {"pay-half": "Оплачена половина тарифа"})
 
     def test_explicit_empty_and_partially_read_debt(self):
         title = "Автосделка: НГ 3г 1101-сп2"
@@ -191,7 +206,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(view.debtors, ("Иванов Иван + Анна",))
         self.assertFalse(view.deal.list_issue)
 
-    def test_short_payment_export_credits_unique_full_tariffs(self):
+    def test_short_payment_export_credits_unique_full_and_half_tariffs(self):
         roster = ("1. Иванов Иван\n2. Сидоров Сидор\n3. Петров Пётр\n"
                   "4. Орлов Олег\n5. Волков Антон\n6. Волков Павел")
         crm = self.crm((100, "НГ 3г 1101-сп2", f"3г\n{roster}", f"Долг:\n{roster}"))
@@ -209,8 +224,8 @@ class ReconciliationTests(unittest.TestCase):
 
         rows = reconcile(read_payments(path).report(DAY), crm).rows
         view = class_reconciliation(rows)
-        self.assertEqual(view.credited, ("Иванов Иван", "Сидоров Сидор"))
-        self.assertEqual(view.debtors, ("Петров Пётр", "Орлов Олег", "Волков Антон", "Волков Павел"))
+        self.assertEqual(view.credited, ("Иванов Иван", "Сидоров Сидор", "Петров Пётр"))
+        self.assertEqual(view.debtors, ("Орлов Олег", "Волков Антон", "Волков Павел"))
         self.assertEqual(len(view.warnings), 4)
         self.assertTrue(any("несколько строк списка или оплат" in warning for warning in view.warnings))
         reviewed_ids = dict(view.payment_reviews)
