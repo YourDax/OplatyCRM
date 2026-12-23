@@ -263,11 +263,44 @@ class BrowserCrmTest(unittest.TestCase):
         payment = Payment(self.payment.school, "2", "б", "Петров Пётр", 1400, 1, "2")
         school = SchoolPayments(payment.school, (*self.report.schools[0].classes, ClassPayments("2б", (payment,))))
         report = DailyReport(self.report.day, (school,), ())
-        crm = FixtureCrm([self.target, lead(2, "НГ 2б 1101-сп1"), lead(3, "НГ 1б 1101-сп2")])
+        crm = FixtureCrm([self.target, lead(2, "НГ 2б 1101-сп1"), lead(3, "НГ 1б 1101-сп2")],
+                         [Note("10", "Долг\n1. Иванов Иван\n2. Петров Пётр", 1)])
         snapshot = crm.search(report, {}, cached_deals={mapping_key(self.payment): "1"})
         self.assertEqual(["1101"], crm.school_queries)
         self.assertEqual(["1", "2"], [card.id for card in snapshot.cards])
         self.assertEqual(((mapping_key(payment), "2"),), snapshot.cache_updates)
+
+    def test_cached_branch_rechecked_for_each_payment_even_with_partial_search_results(self):
+        class BranchCrm(FixtureCrm):
+            def pages(self, path, key, **params):
+                for item in super().pages(path, key, **params):
+                    if key == "leads" and params.get("query") and item["id"] == 3:
+                        continue
+                    yield item
+
+            def read_card(self, id_, **kwargs):
+                names = {"1": "Иванов Иван\n2. Петров Сергей", "2": "Сидоров Олег",
+                         "3": "Петров Миша\n2. Орлова Ксюша"}
+                self.notes = [Note(id_, "Долг\n1. " + names[id_], 1)]
+                return super().read_card(id_, **kwargs)
+
+        school = "Гимназия"
+        aliases = {normalize(school): "Под_Курс"}
+        for names, expected in [(("Петров Михаил", "Орлова Ксения"), ["3", "3"]),
+                                (("Иванов Иван", "Петров Михаил"), ["1", "3"])]:
+            with self.subTest(names=names):
+                payments = tuple(Payment(school, "1", "а", name, 1500, 1, str(i))
+                                 for i, name in enumerate(names))
+                group = ClassPayments("1 а", payments)
+                report = replace(self.report, schools=(SchoolPayments(school, (group,)),))
+                crm = BranchCrm([lead(i, f"НГ 1а Под_Курс-сп{i}") for i in range(1, 4)])
+                key = mapping_key(payments[0])
+                snapshot = crm.search(report, {}, aliases, cached_deals={key: "1"})
+                self.assertEqual(["под_курс", None], crm.school_queries)
+                self.assertEqual(((key, None),), snapshot.cache_updates)
+                rows = reconcile(report, snapshot.as_crm(), school_aliases=aliases).rows
+                self.assertEqual(expected, [row.deal.deal_id for row in rows])
+                self.assertTrue(all(row.matched_name for row in rows))
 
     def test_refresh_discards_ambiguous_cache_and_manual_choice_takes_priority(self):
         key = mapping_key(self.payment)

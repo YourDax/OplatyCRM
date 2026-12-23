@@ -81,6 +81,16 @@ class ReconciliationTests(unittest.TestCase):
                 manual = reconcile(report, crm, {mapping_key(self.payment): "100"}).rows[0]
                 self.assertEqual(manual.deal.deal_id, "100")
 
+    def test_empty_branch_allows_only_full_match_and_failed_read_stays_ambiguous(self):
+        target = Card("2", "НГ 3г 1101-сп2", (Note("1", "Долг: Иванов Иван", 1),))
+        for error, name, expected in (("", "Иванов Иван", "2"), ("", "Иванов", None),
+                                      ("Ошибка чтения", "Иванов Иван", None)):
+            other = Card("1", "НГ 3г 1101-сп1", (), read_error=error)
+            payment = Payment(SCHOOL, "3", "Г", name, 1500, 1, "pay-1")
+            for cards in ((other, target), (target, other)):
+                row, = reconcile(report_for(payment), CrmSnapshot(cards).as_crm()).rows
+                self.assertEqual(row.deal and row.deal.deal_id, expected)
+
     def test_short_name_and_trailing_marks_in_debt_and_payment(self):
         for payer, debtor in (("Войнова Софья", "Войнова соня"),
                               ("Войнова соня++", "Войнова София +"),

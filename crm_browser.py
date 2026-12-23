@@ -17,8 +17,8 @@ from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTi
 from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_blocks
 from payment_mode import PaymentMode
 from reconciliation import (
-    DEBT, CrmFile, Deal, DealIssue, class_key, deal_key, has_new_year_prefix,
-    normalize, payment_school_code, pick_lists, roster_key, scoped_keys,
+    DEAL_BRANCH, DEBT, NO_ORDER_LIST, CrmFile, Deal, DealIssue, class_key, deal_key, has_new_year_prefix,
+    normalize, payment_school_code, pick_lists, roster_key, scoped_keys, select_deal,
 )
 
 
@@ -113,7 +113,7 @@ class Card:
         if len(debt_notes) > 1:
             issue = "В карточке несколько примечаний «Долг»"
         if not orders:
-            roster_issue = self.source_error or "В сделке не найден список на заказ"
+            roster_issue = self.source_error or NO_ORDER_LIST
         elif not roster:
             roster_issue = "В сделке найдены разные списки на заказ"
         if source != "Долг" and len(debt_notes) <= 1:
@@ -692,6 +692,7 @@ class BrowserCrm:
             self.check_stop()
             school_code = payment_school_code(school.name, school_aliases)
             pending = {}
+            recheck = {}
             for group in school.classes:
                 grade = class_key(group.label)
                 key = roster_key(school.name, group.label)
@@ -712,8 +713,13 @@ class BrowserCrm:
                 if not scoped and not manual_id and not refresh and (id_ := cached_deals.get(key)):
                     card = read(id_) if re.fullmatch(r"[0-9]+", id_) else None
                     if card and deal_key(card.title, school_code) == (school_code, grade):
-                        cards[card.id] = card
-                        continue
+                        # The class key is shared by all branches. A surname alone
+                        # cannot rule out a better match in another building.
+                        deal = card.as_deal()
+                        if all(select_deal(p, (deal,), allow_surname=False) for p in group.payments):
+                            cards[card.id] = card
+                            continue
+                        recheck[grade] = card.id
                 pending.setdefault(grade, []).append((key, manual_id))
             if not pending:
                 continue
@@ -728,6 +734,9 @@ class BrowserCrm:
             if grades - found.keys() and (number := re.fullmatch(r"[^\W\d_]+[_-](\d+)", school_code)):
                 for grade, ids in self.find_school_leads(school_code, grades, number[1], headers, mode).items():
                     found.setdefault(grade, set()).update(ids)
+            # Keep the verified title even if the CRM text index omits this branch.
+            for grade, id_ in recheck.items():
+                found.setdefault(grade, set()).add(id_)
             searches.append((school_code, pending, found))
             if grades - found.keys():
                 missing_schools.add(school_code)
@@ -735,6 +744,18 @@ class BrowserCrm:
             # before we decide whether a class has a unique match.
             for id_ in sorted(set().union(*found.values())):
                 read(id_)
+            # The index may return only some branches, even on a manual refresh.
+            for group in school.classes:
+                grade = class_key(group.label)
+                ids = found.get(grade, ())
+                deals = tuple(read_cards[i].as_deal() for i in ids if i in read_cards)
+                if grade not in recheck and not any(
+                    (d.people or d.order_people) and DEAL_BRANCH.search(d.title) for d in deals
+                ):
+                    continue
+                if any(not select_deal(p, deals, allow_surname=False) for p in group.payments):
+                    missing_schools.add(school_code)
+                    break
 
         if missing_schools and progress is not None:
             progress("Ищем оставшиеся сделки по всей воронке…")

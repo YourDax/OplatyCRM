@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QMessageBox,
     QInputDialog,
+    QLabel,
+    QPlainTextEdit,
     QTreeView,
     QVBoxLayout,
 )
@@ -140,6 +142,76 @@ class ReconciliationController:
         self.rebuild_flags()
         self.apply_filters()
 
+    def payment_double_clicked(self, index):
+        payment = self.payments.rows[index.row()]
+        if any(row.payment == payment for row in self.unresolved_cards):
+            self.choose_card_button.click()
+        else:
+            self.edit_payment()
+
+    def choose_payment_card(self):
+        rows = self.unresolved_cards
+        if not rows:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Выберите карточку amoCRM для оплаты")
+        dialog.resize(540, 420)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Оплата"))
+        payments = QComboBox()
+        selected = self.selected_payment()
+        for i, row in enumerate(rows):
+            p = row.payment
+            payments.addItem(f"{p.name} · {p.amount} ₽ · № {p.order_id}")
+            if p == selected:
+                payments.setCurrentIndex(i)
+        layout.addWidget(payments)
+        layout.addWidget(QLabel("Карточка класса"))
+        cards = QComboBox()
+        layout.addWidget(cards)
+        preview = QPlainTextEdit()
+        preview.setReadOnly(True)
+        layout.addWidget(preview)
+        controls = QHBoxLayout()
+        confirm = self.button("Привязать только эту оплату", dialog.accept)
+        controls.addWidget(confirm)
+        controls.addWidget(self.button("Отмена", dialog.reject))
+        layout.addLayout(controls)
+
+        def show_card():
+            index = cards.currentIndex()
+            confirm.setEnabled(index > 0)
+            if index <= 0:
+                preview.clear()
+                return
+            deal = rows[payments.currentIndex()].candidates[index - 1]
+            debt = "\n".join(deal.debt_notes) or "Нет примечания «Долг»"
+            order = "\n".join(deal.order_people) or deal.order_issue or "Нет списка"
+            preview.setPlainText("\n\n".join(filter(None, (deal.list_issue, debt, "Список на заказ\n" + order))))
+
+        def show_choices():
+            cards.clear()
+            cards.addItem("Выберите карточку…")
+            for deal in rows[payments.currentIndex()].candidates:
+                cards.addItem(f"{deal.title} · № {deal.deal_id}", deal.deal_id)
+
+        payments.currentIndexChanged.connect(show_choices)
+        cards.currentIndexChanged.connect(show_card)
+        show_choices()
+        if not dialog.exec() or not cards.currentData():
+            return
+        path = self.mapping_path()
+        mappings = load_mappings(path)
+        mappings[scoped_keys(rows[payments.currentIndex()].payment)[0]] = cards.currentData()
+        try:
+            save_mappings(path, mappings)
+        except OSError as error:
+            QMessageBox.warning(self, "Сверка", str(error))
+            return
+        self.recompute_crm()
+        self.rebuild_flags()
+        self.apply_filters()
+
     def copy_debtors(self):
         if self.class_view is not None and self.class_view.can_copy:
             QApplication.clipboard().setText(self.class_view.clipboard_text)
@@ -212,6 +284,11 @@ class ReconciliationController:
             rows = tuple(p for p in rows if p.order_id in visible)
         self.payments.new_orders = self.new_orders
         self.payments.set_rows(rows, statuses, reviews)
+        self.unresolved_cards = tuple(matches[p.order_id] for p in rows
+                                      if self.current_class and p.order_id in matches
+                                      and len(matches[p.order_id].candidates) > 1)
+        self.choose_card_button.setVisible(bool(self.unresolved_cards))
+        self.choose_card_button.setText(f"Выбрать карточку… · оплат без привязки: {len(self.unresolved_cards)}")
         self.debt_model.removeRows(0, self.debt_model.rowCount())
         if self.class_view and (self.class_view.can_copy or self.class_view.debtors):
             self.debt_title.setText(f"Должники после сверки · {len(self.class_view.debtors)}")
@@ -219,6 +296,7 @@ class ReconciliationController:
         else:
             self.debt_title.setText("Должники после сверки")
             self.debt_summary.setText("Выберите корпус" if combined else
+                                      "Выберите карточку для оплаты" if self.unresolved_cards else
                                       "Список не найден" if self.current_class else "Выберите класс")
         self.debt_summary.setVisible(bool(self.debt_summary.text()))
         if self.class_view:

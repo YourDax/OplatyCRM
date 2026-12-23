@@ -32,6 +32,7 @@ LATIN_LETTERS = str.maketrans("abcehkmoptxy", "авсенкмортху")
 EMPTY_DEBT = {"нет", "нет долга", "нет долгов", "долгов нет", "0", "все оплатили", "все оплачено"}
 CONFIRMED_MATCHES = {"Совпали имя и фамилия", "Однозначная фамилия в списке", "Подтверждено менеджером"}
 RETAINED_ROWS = "Не распознано полностью, сохранено строк"
+NO_ORDER_LIST = "В сделке не найден список на заказ"
 SCHOOL_NAMES_KEY = "_school_names"
 
 
@@ -335,7 +336,7 @@ def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None
     return Reconciliation(tuple(rows), crm.issues, len(crm.deals))
 
 
-def select_deal(payment: Payment, candidates: tuple[Deal, ...]) -> Deal | None:
+def select_deal(payment: Payment, candidates: tuple[Deal, ...], *, allow_surname: bool = True) -> Deal | None:
     tokens, multiple = payment_tokens(payment.name)
     if multiple or not tokens:
         return None
@@ -358,13 +359,19 @@ def select_deal(payment: Payment, candidates: tuple[Deal, ...]) -> Deal | None:
                 full_matches.append(deal)
                 break
             # Rosters use surname first. Payment fields can be in either order.
-            if parts[0] in payer:
+            if allow_surname and parts[0] in payer:
                 found_surname = True
         if not readable:
-            return None
+            # A genuinely empty card cannot establish a surname match.
+            # A failed read or a malformed roster still needs manual review.
+            if deal.people or deal.order_people or deal.list_issue not in ("", NO_ORDER_LIST) or (
+                deal.order_issue not in ("", NO_ORDER_LIST)
+            ):
+                return None
+            allow_surname = False
         if found_surname:
             surname_matches.append(deal)
-    matches = full_matches or surname_matches
+    matches = full_matches or (surname_matches if allow_surname else [])
     return matches[0] if len(matches) == 1 else None
 
 

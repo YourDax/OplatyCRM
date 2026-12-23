@@ -577,6 +577,42 @@ class QtMigrationTests(unittest.TestCase):
             self.wait_for(window.open_deal)
             show.assert_called_once_with("2")
 
+    def test_choose_ambiguous_card_from_class(self):
+        window = self.window
+        snapshot = CrmSnapshot(tuple(
+            Card(str(i), f"НГ 1б 1002-сп{i}", (Note(str(i), f"Долг:\n1. Иванов Иван\n2. {other}", 1),))
+            for i, other in enumerate(("Петров Пётр", "Сидоров Олег"), 1)
+        ))
+        with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=snapshot):
+            window.connect_crm()
+            self.wait_for(window.crm_button)
+        window.show()
+        self.assertTrue(window.choose_card_button.isVisible())
+        self.assertIsNone(window.selected_crm_card())
+        observed = []
+
+        def choose():
+            dialog = QApplication.activeModalWidget()
+            try:
+                payments, cards = dialog.findChildren(QComboBox)
+                confirm = dialog.findChildren(QPushButton)[0]
+                observed.append((payments.count(), cards.count(), confirm.isEnabled()))
+                cards.setCurrentIndex(cards.findData("2"))
+                observed.append(dialog.findChild(QPlainTextEdit).toPlainText())
+                confirm.click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        QTimer.singleShot(0, choose)
+        window.choose_card_button.click()
+        self.assertEqual(observed[0], (1, 3, False))
+        self.assertIn("Сидоров Олег", observed[1])
+        self.assertTrue(window.choose_card_button.isHidden())
+        self.assertEqual(window.selected_crm_card().id, "2")
+        self.assertEqual(window.class_view.debtors, ("Сидоров Олег",))
+        self.assertEqual(load_mappings(window.mapping_path()), {scoped_keys(window.payments.rows[0])[0]: "2"})
+
     def test_same_class_in_two_branches_keeps_debts_separate(self):
         window = self.window
         window.load_file(self.fixture.source([payment_row("a"), payment_row("b", Name="Петров Пётр")]))

@@ -374,6 +374,9 @@ class Preview(QMainWindow, QtEditing, WorkspaceUI, PaymentController, CrmControl
         paid = QVBoxLayout(paid_panel)
         paid.setContentsMargins(4, 4, 4, 4)
         paid.addWidget(QLabel("Оплаты из выгрузки"))
+        self.choose_card_button = self.button("Выбрать карточку…", self.choose_payment_card)
+        self.choose_card_button.hide()
+        paid.addWidget(self.choose_card_button)
         table = QTableView()
         self.payment_table = table
         self.payments = PaymentsTable(table)
@@ -399,7 +402,7 @@ class Preview(QMainWindow, QtEditing, WorkspaceUI, PaymentController, CrmControl
         for index, button in enumerate(self.payment_buttons):
             payment_actions.addWidget(button, index // 2, index % 2)
         paid.addLayout(payment_actions)
-        table.doubleClicked.connect(lambda _index: self.edit_payment())
+        table.doubleClicked.connect(self.payment_double_clicked)
         table.selectionModel().currentChanged.connect(lambda *_: self.update_actions())
         comparison.addWidget(paid_panel)
         debt_panel = QWidget()
@@ -753,6 +756,7 @@ class Preview(QMainWindow, QtEditing, WorkspaceUI, PaymentController, CrmControl
         active = self.current_class is not None
         self.class_actions.setVisible(active)
         refreshing = self.crm_refresh is not None
+        self.choose_card_button.setEnabled(not refreshing and not self.crm_writing_debt)
         self.crm_loading.setVisible(refreshing)
         self.crm_label.setVisible(not refreshing)
         self.crm_button.setEnabled(not refreshing and not self.crm_writing_debt)
