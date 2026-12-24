@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 from payments import ClassPayments, SchoolPayments
 from reconciliation import (
+    deal_branch,
     load_mappings,
     load_school_aliases,
     mapping_key,
@@ -221,6 +222,13 @@ class ReconciliationController:
         if index.siblingAtColumn(0) != previous.siblingAtColumn(0):
             self.select_group(index, previous)
 
+    def select_payment_branch(self, index):
+        if self.branch_picker.isHidden() or self.branch_picker.currentData() is not None:
+            return
+        deal = self.payments.branches.get(self.payments.rows[index.row()].order_id)
+        if deal:
+            self.branch_picker.setCurrentIndex(self.branch_picker.findData(deal.deal_id))
+
     def select_group(self, index, _previous):
         group = index.siblingAtColumn(0).data(self.entry_role)
         school = group if isinstance(group, SchoolPayments) else index.parent().data(self.entry_role)
@@ -244,9 +252,12 @@ class ReconciliationController:
         picker.blockSignals(True)
         picker.clear()
         if len(deals) > 1:
-            picker.addItem("Все оплаты · выберите корпус для сверки долгов")
+            picker.addItem(f"Все оплаты · найдено сделок: {len(deals)} · выберите корпус")
             for deal in deals.values():
-                picker.addItem(f"{deal.title} · {deal.deal_id}", deal.deal_id)
+                branch = deal_branch(deal.title).upper() or f"№{deal.deal_id}"
+                names = ", ".join(row.payment.name for row in matched_rows
+                                  if row.deal and row.deal.deal_id == deal.deal_id)
+                picker.addItem(f"{branch} · {names} · {deal.title} · {deal.deal_id}", deal.deal_id)
             # A filter may have hidden the entire previously selected branch.
             if selected in deals and any(row.deal and row.deal.deal_id == selected
                                          and self.visible_payment(row.payment, school, group) for row in matched_rows):
@@ -283,7 +294,8 @@ class ReconciliationController:
                        if self.visible_payment(p, school, item)} if isinstance(school, SchoolPayments) else set()
             rows = tuple(p for p in rows if p.order_id in visible)
         self.payments.new_orders = self.new_orders
-        self.payments.set_rows(rows, statuses, reviews)
+        branches = {row.payment.order_id: row.deal for row in matched_rows if row.deal} if combined else {}
+        self.payments.set_rows(rows, statuses, reviews, branches)
         self.unresolved_cards = tuple(matches[p.order_id] for p in rows
                                       if self.current_class and p.order_id in matches
                                       and len(matches[p.order_id].candidates) > 1)
@@ -295,7 +307,7 @@ class ReconciliationController:
             self.debt_summary.setText("" if self.class_view.can_copy else "Список неполный")
         else:
             self.debt_title.setText("Должники после сверки")
-            self.debt_summary.setText("Выберите корпус" if combined else
+            self.debt_summary.setText("Выберите корпус выше или дважды нажмите на оплату" if combined else
                                       "Выберите карточку для оплаты" if self.unresolved_cards else
                                       "Список не найден" if self.current_class else "Выберите класс")
         self.debt_summary.setVisible(bool(self.debt_summary.text()))

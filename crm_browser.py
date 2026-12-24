@@ -17,7 +17,7 @@ from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTi
 from crm_order import DEBT_HEADING, roster_blocks, task_lines, task_roster_blocks
 from payment_mode import PaymentMode
 from reconciliation import (
-    DEAL_BRANCH, DEBT, NO_ORDER_LIST, CrmFile, Deal, DealIssue, class_key, deal_key, has_new_year_prefix,
+    DEAL_BRANCH, DEBT, NO_ORDER_LIST, CrmFile, Deal, DealIssue, payment_class, deal_branch, deal_key, has_new_year_prefix,
     normalize, payment_school_code, pick_lists, roster_key, scoped_keys, select_deal,
 )
 
@@ -694,7 +694,7 @@ class BrowserCrm:
             pending = {}
             recheck = {}
             for group in school.classes:
-                grade = class_key(group.label)
+                grade, branch = payment_class(group.label)
                 key = roster_key(school.name, group.label)
                 scoped = {mappings[k] for payment in group.payments
                           for k in scoped_keys(payment)[:2] if k in mappings} if mappings else set()
@@ -712,7 +712,8 @@ class BrowserCrm:
                     continue
                 if not scoped and not manual_id and not refresh and (id_ := cached_deals.get(key)):
                     card = read(id_) if re.fullmatch(r"[0-9]+", id_) else None
-                    if card and deal_key(card.title, school_code) == (school_code, grade):
+                    if (card and deal_key(card.title, school_code) == (school_code, grade)
+                            and (not branch or deal_branch(card.title) == branch)):
                         # The class key is shared by all branches. A surname alone
                         # cannot rule out a better match in another building.
                         deal = card.as_deal()
@@ -720,7 +721,7 @@ class BrowserCrm:
                             cards[card.id] = card
                             continue
                         recheck[grade] = card.id
-                pending.setdefault(grade, []).append((key, manual_id))
+                pending.setdefault(grade, []).append((key, manual_id, branch))
             if not pending:
                 continue
             if progress is not None:
@@ -746,8 +747,14 @@ class BrowserCrm:
                 read(id_)
             # The index may return only some branches, even on a manual refresh.
             for group in school.classes:
-                grade = class_key(group.label)
+                grade, branch = payment_class(group.label)
+                if grade not in pending:
+                    continue
                 ids = found.get(grade, ())
+                if branch:
+                    if not any(i in read_cards and deal_branch(read_cards[i].title) == branch for i in ids):
+                        missing_schools.add(school_code)
+                    continue
                 deals = tuple(read_cards[i].as_deal() for i in ids if i in read_cards)
                 if grade not in recheck and not any(
                     (d.people or d.order_people) and DEAL_BRANCH.search(d.title) for d in deals
@@ -773,9 +780,10 @@ class BrowserCrm:
                 unique = read_cards.get(next(iter(ids))) if len(ids) == 1 else None
                 if unique and deal_key(unique.title, school_code) != (school_code, grade):
                     unique = None
-                for key, manual_id in groups:
-                    if not manual_id and (unique or key in cached_deals):
-                        cache_updates[key] = unique.id if unique else None
+                for key, manual_id, branch in groups:
+                    match = unique if unique and (not branch or deal_branch(unique.title) == branch) else None
+                    if not manual_id and (match or key in cached_deals):
+                        cache_updates[key] = match.id if match else None
 
         issues = tuple(DealIssue(id_, headers.get(id_, ""), errors[id_])
                        for id_ in sorted((headers.keys() | manual_ids) & errors.keys()))

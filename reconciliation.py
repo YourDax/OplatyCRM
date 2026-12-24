@@ -52,6 +52,19 @@ def class_key(label: str) -> str:
     return ""
 
 
+def payment_class(label: str) -> tuple[str, str]:
+    # Keep roster_key separate so a manual binding for 3б/2 never covers all of 3б.
+    base, slash, number = normalize(label).rpartition("/")
+    if slash and number.strip().isdecimal() and (grade := class_key(base)) and grade[0].isdigit():
+        return grade, "сп" + number.strip()
+    return class_key(label), ""
+
+
+def deal_branch(title: str) -> str:
+    match = DEAL_BRANCH.search(normalize(title))
+    return "".join(match[0].split())[1:] if match else ""
+
+
 def payment_school_code(label: str, aliases: dict[str, str] | None = None) -> str:
     text = normalize(label)
     if aliases and (alias := normalize(aliases.get(text, ""))):
@@ -179,6 +192,14 @@ class Reconciliation:
     @cached_property
     def rows_by_order(self):
         return {row.payment.order_id: row for row in self.rows}
+
+    @cached_property
+    def rows_by_deal(self):
+        groups = defaultdict(list)
+        for row in self.rows:
+            if row.deal and row.deal.deal_id:
+                groups[row.deal.deal_id].append(row)
+        return {key: tuple(rows) for key, rows in groups.items()}
 
 
 @dataclass(frozen=True)
@@ -315,8 +336,10 @@ def reconcile(report: DailyReport, crm: CrmFile, mappings: dict[str, str] | None
         else:
             school_deals = by_school[code]
         for group in school.classes:
-            grade = class_key(group.label)
+            grade, branch = payment_class(group.label)
             possible = tuple(school_deals.get(grade, ())) if code and grade else ()
+            if branch:
+                possible = tuple(deal for deal in possible if deal_branch(deal.title) == branch)
             for payment in group.payments:
                 mapped = mapped_card(payment, mappings) if mappings else None
                 if mapped in by_id:

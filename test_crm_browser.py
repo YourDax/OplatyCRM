@@ -314,6 +314,29 @@ class BrowserCrmTest(unittest.TestCase):
         self.assertEqual(["2"], [card.id for card in snapshot.cards])
         self.assertEqual((), snapshot.cache_updates)
 
+    def test_explicit_branch_in_payment_with_partial_school_search(self):
+        class PartialCrm(FixtureCrm):
+            def pages(self, path, key, **params):
+                for item in super().pages(path, key, **params):
+                    if key == "leads" and params.get("query") and item["id"] == 2:
+                        continue
+                    yield item
+
+        school = "Школа Бородино"
+        aliases = {normalize(school): "бородино"}
+        groups = tuple(ClassPayments(f"3 {letter}", (
+            Payment(school, "3", letter, "Иванов Иван", 1500, 1, letter),
+        )) for letter in ("б", "б/2", "б/4"))
+        report = replace(self.report, schools=(SchoolPayments(school, groups),))
+        crm = PartialCrm([lead(i, f"НГ 3б Бородино-сп{i}") for i in (2, 3)],
+                         [Note("10", "Долг: Иванов Иван", 1)])
+        key = mapping_key(groups[1].payments[0])
+        self.assertNotEqual(key, mapping_key(groups[0].payments[0]))
+        snapshot = crm.search(report, {}, aliases, cached_deals={key: "3"})
+        self.assertEqual(["бородино", None], crm.school_queries)
+        rows = reconcile(report, snapshot.as_crm(), school_aliases=aliases).rows
+        self.assertEqual([None, "2", None], [row.deal and row.deal.deal_id for row in rows])
+
     def test_school_alias_drives_search_and_reconciliation(self):
         school = "Ногинск центр образования"
         payment = Payment(school, "1", "б", "Иванов Иван", 1400, 1, "1")

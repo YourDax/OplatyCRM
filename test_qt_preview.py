@@ -317,12 +317,17 @@ class QtMigrationTests(unittest.TestCase):
         self.assertFalse(w.write_debt_button.isEnabled())
         self.assertFalse(w.payments.rows)
 
-    def test_session_and_auto_advance(self):
+    def test_session_and_manual_advance(self):
         w = self.window
         w.load_file(self.fixture.source([payment_row("a"), payment_row("b", класс="4")]))
         self.wait_for(w.open_file)
         self.pick_class()
+        w.set_filter("pending")
+        selected = w.schools.currentIndex()
         w.confirm_class()
+        self.assertEqual(w.schools.currentIndex(), selected)
+        self.assertFalse(w.schools.isRowHidden(selected.row(), selected.parent()))
+        w.next_pending()
         self.assertEqual(w.current_class[1].label, "4 А")
         w.save_session()
         reopened = Preview()
@@ -332,6 +337,17 @@ class QtMigrationTests(unittest.TestCase):
         self.wait_for(reopened.open_file)
         self.assertEqual(reopened.current_class[1].label, "4 А")
         self.assertEqual(len(reopened.marked), 1)
+
+    def test_mark_school_keeps_selection_with_pending_filter(self):
+        w = self.window
+        w.load_file(self.fixture.source([payment_row("a"), payment_row("b", школа="Школа 1002")]))
+        self.wait_for(w.open_file)
+        w.set_filter("pending")
+        school = w.groups.index(0, 0)
+        w.schools.setCurrentIndex(school)
+        w.toggle_progress(school.siblingAtColumn(2))
+        self.assertEqual(w.schools.currentIndex(), school)
+        self.assertFalse(w.schools.isRowHidden(0, school.parent()))
 
     def test_large_period_switch_and_cached_local_edit(self):
         w = self.window
@@ -643,18 +659,26 @@ class QtMigrationTests(unittest.TestCase):
 
     def test_same_class_in_two_branches_keeps_debts_separate(self):
         window = self.window
-        window.load_file(self.fixture.source([payment_row("a"), payment_row("b", Name="Петров Пётр")]))
+        window.load_file(self.fixture.source([payment_row("a"), payment_row("b", Name="Петров Пётр"),
+                                              payment_row("c", Name="Орлов Олег", Класс_буква="А/2")]))
         self.wait_for(window.open_file)
         self.pick_class()
         snapshot = CrmSnapshot((
             Card("1", "НГ 3а 1-сп1", (Note("10", "Долг:\n1. Иванов Иван\n2. Сидоров Илья", 1),)),
-            Card("2", "НГ 3а 1-сп2", (Note("20", "Долг:\n1. Петров Пётр\n2. Смирнов Глеб", 1),)),
+            Card("2", "НГ 3а 1-сп2", (Note("20", "Долг:\n1. Петров Пётр\n2. Смирнов Глеб\n3. Орлов Олег", 1),)),
         ))
         with patch.object(window.browser, "open"), patch.object(window.browser, "search", return_value=snapshot):
             window.connect_crm()
             self.wait_for(window.crm_button)
         picker = window.branch_picker
         self.assertEqual(picker.count(), 3)
+        self.assertIn("Петров Пётр", picker.itemText(picker.findData("2")))
+        self.assertIn("СП1", window.payments.index(0, 3).data())
+        self.assertIn("СП2", window.payments.index(1, 3).data())
+        window.payment_table.activated.emit(window.payments.index(1, 0))
+        self.assertEqual(window.selected_crm_card().id, "2")
+        self.assertEqual(window.class_view.debtors, ("Смирнов Глеб",))
+        picker.setCurrentIndex(0)
         self.assertFalse(window.write_debt_button.isEnabled())
         for id_, debtor in (("2", "Смирнов Глеб"), ("1", "Сидоров Илья")):
             picker.setCurrentIndex(picker.findData(id_))

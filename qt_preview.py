@@ -381,6 +381,7 @@ class Preview(QMainWindow, QtEditing, WorkspaceUI, PaymentController, CrmControl
         self.payment_table = table
         self.payments = PaymentsTable(table)
         table.setModel(self.payments)
+        table.activated.connect(self.select_payment_branch)
         table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         table.verticalHeader().hide()
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -411,6 +412,7 @@ class Preview(QMainWindow, QtEditing, WorkspaceUI, PaymentController, CrmControl
         self.debt_title = QLabel("Должники после сверки")
         debt.addWidget(self.debt_title)
         self.debt_summary = QLabel()
+        self.debt_summary.setWordWrap(True)
         self.debt_summary.setObjectName("muted")
         debt.addWidget(self.debt_summary)
         self.copy_debt = self.button("Копировать", self.copy_debtors, primary=True)

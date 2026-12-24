@@ -1,7 +1,7 @@
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from workspace_ui import payment_status
 from payment_mode import PaymentMode
-from reconciliation import HALF_PAYMENT_REASON, GROUP_PAYMENT_STATUS
+from reconciliation import HALF_PAYMENT_REASON, GROUP_PAYMENT_STATUS, deal_branch
 
 
 class PaymentsTable(QAbstractTableModel):
@@ -13,16 +13,18 @@ class PaymentsTable(QAbstractTableModel):
         self.new_orders = set()
         self.rows = ()
         self.statuses = {}
+        self.branches = {}
         self.reviews = {}
         self.tariffs = PaymentMode.NEW_YEAR.tariffs
         self.warning = self.warning_text = None
         self.tariff_color = self.tariff_text = None
         self.date_format = None
 
-    def set_rows(self, rows, statuses=None, reviews=None):
+    def set_rows(self, rows, statuses=None, reviews=None, branches=None):
         self.beginResetModel()
         self.rows = rows
         self.statuses = statuses or {}
+        self.branches = branches or {}
         self.reviews = reviews or {}
         self.endResetModel()
 
@@ -61,9 +63,10 @@ class PaymentsTable(QAbstractTableModel):
                 if role == Qt.ItemDataRole.DisplayRole:
                     return row.day.strftime(self.date_format)
             return None
+        deal = self.branches.get(row.order_id)
         if role == Qt.ItemDataRole.ToolTipRole:
             if index.column() == 0:
-                return row.name
+                return f"{row.name}\n{deal.title} · {deal.deal_id}" if deal else row.name
             return review or ("Сумма или состав заказа требуют проверки" if tariff_review else status)
         if role != Qt.ItemDataRole.DisplayRole:
             return None
@@ -71,6 +74,9 @@ class PaymentsTable(QAbstractTableModel):
         status = payment_status(row, status, review, self.tariffs)
         if row.order_id in self.new_orders:
             status = "Новая оплата" if status == "Ожидает сверки" else "Новая · " + status
+        if deal and index.column() == 3:
+            branch = deal_branch(deal.title).upper() or f"№{deal.deal_id}"
+            return f"{branch} · {status}"
         return (row.name, money(row.amount), quantity, status)[index.column()]
 
 

@@ -212,7 +212,12 @@ class QtEditing:
             matched_rows = tuple(match_payment(payment, (deal,)) for payment in group.payments)
         if deal is None:
             return None, matched_rows
-        view = class_reconciliation(matched_rows, deal, mode=self.current_mode, tariffs=self.report.tariffs)
+        # A single CRM debt note may cover both 3б and 3б/2 in the export.
+        debt_rows = matched_rows
+        if deal.deal_id and self.comparison:
+            debt_rows = self.comparison.rows_by_deal[deal.deal_id] + tuple(
+                row for row in matched_rows if not row.deal)
+        view = class_reconciliation(debt_rows, deal, mode=self.current_mode, tariffs=self.report.tariffs)
         manual = self.roster_edits.get((key, "result"))
         if manual is not None:
             names, previous_credits = manual

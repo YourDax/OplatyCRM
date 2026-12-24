@@ -199,6 +199,8 @@ class WorkspaceUI:
                         by_deal[row.deal.deal_id].append(row)
                 reviews = {}
                 for deal_id, rows in by_deal.items():
+                    if deal_id and self.comparison:
+                        rows = self.comparison.rows_by_deal[deal_id]
                     cache_key = key, deal_id
                     inputs = self.current_mode, self.report.tariffs, tuple(rows)
                     previous = self.review_cache.get(cache_key)
@@ -263,30 +265,32 @@ class WorkspaceUI:
             return (key in self.marked) == (code == "done")
         return code == "all" or code in self.flags.get(payment.order_id, ())
 
-    def apply_filters(self, *_):
+    def apply_filters(self, *_, keep_selection=False):
         if not hasattr(self, "report") or not self.centralWidget().isEnabled():
             return
         self.search_timer.stop()
         active = bool(self.search.text() or self.filter_box.currentIndex())
-        current = self.schools.currentIndex()
+        current = self.schools.currentIndex().siblingAtColumn(0)
         target = None
         keep = False
         for i, school in enumerate(self.report.schools):
             parent = self.groups.index(i, 0)
             found = False
             for j, group in enumerate(school.classes):
+                child = self.groups.index(j, 0, parent)
                 visible = not active or any(self.visible_payment(p, school, group) for p in group.payments)
+                if keep_selection and current in (child, parent) and not self.schools.isRowHidden(j, parent):
+                    visible = True
                 self.schools.setRowHidden(j, parent, not visible)
                 if visible:
                     found = True
-                    child = self.groups.index(j, 0, parent)
                     if target is None:
                         target = child
-                    keep |= current.siblingAtColumn(0) == child
+                    keep |= current == child
             self.schools.setRowHidden(i, QModelIndex(), not found)
             if found and active:
                 self.schools.expand(parent)
-            keep |= found and current.siblingAtColumn(0) == parent
+            keep |= found and current == parent
         if not keep:
             self.schools.setCurrentIndex(target if target is not None else QModelIndex())
         self.select_group(self.schools.currentIndex(), None)

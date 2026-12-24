@@ -237,9 +237,7 @@ class PaymentController:
         self.rebuild_flags()
         if not mark and self.snapshot is None and self.crm_refresh is None:
             self.set_crm_status("Есть необработанные классы. Запустите сверку amoCRM.")
-        if mark and isinstance(entry, ClassPayments):
-            self.next_pending()
-        self.apply_filters()
+        self.apply_filters(keep_selection=mark)
 
     def update_progress(self, node, school):
         total = 0
