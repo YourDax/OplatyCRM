@@ -7,7 +7,7 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
-from excel_report import AMBER, create_workbook, save_report
+from excel_report import TARIFF_BLUE, create_workbook, save_report
 from payment_mode import PaymentMode
 from payments import ImportErrorXlsx, eligible, read_payments
 
@@ -110,7 +110,7 @@ class PaymentTests(unittest.TestCase):
                 cells = [cell for cell in book.worksheets[1]["B"] if isinstance(cell.value, int)]
                 self.assertEqual(len(cells), report.count)
                 for cell in cells:
-                    self.assertEqual(cell.fill.fgColor.rgb == f"00{AMBER}", cell.value not in report.mode.tariffs)
+                    self.assertEqual(cell.fill.fgColor.rgb == f"00{TARIFF_BLUE}", cell.value not in report.mode.tariffs)
 
     def test_price_per_position_separates_overlapping_group_totals(self):
         data = read_payments(self.source([
@@ -157,7 +157,7 @@ class PaymentTests(unittest.TestCase):
                 self.addCleanup(book.close)
                 sheet = book.worksheets[1]
                 row = next(row for row in sheet.iter_rows() if row[1].value == amount)
-                self.assertEqual(row[1].fill.fgColor.rgb, f"00{AMBER}")
+                self.assertEqual(row[1].fill.fgColor.rgb, f"00{TARIFF_BLUE}")
                 self.assertEqual(row[2].value, Decimal("30.5"))
 
     def test_report_and_review(self):

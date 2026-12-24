@@ -96,6 +96,11 @@ class Payment:
     def needs_tariff_review(self, tariffs: tuple[int, ...]) -> bool:
         return self.amount not in tariffs or (self.quantity or 0) > 1
 
+    def is_half_or_multiple(self, tariffs: tuple[int, ...]) -> bool:
+        return self.needs_tariff_review(tariffs) and any(
+            self.amount > 0 and self.amount * 2 % tariff == 0 for tariff in tariffs
+        )
+
     @property
     def surname(self) -> str:
         return self.name.split()[0]

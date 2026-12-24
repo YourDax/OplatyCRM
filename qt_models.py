@@ -1,6 +1,7 @@
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from workspace_ui import payment_status
 from payment_mode import PaymentMode
+from reconciliation import HALF_PAYMENT_REASON, GROUP_PAYMENT_STATUS
 
 
 class PaymentsTable(QAbstractTableModel):
@@ -15,6 +16,7 @@ class PaymentsTable(QAbstractTableModel):
         self.reviews = {}
         self.tariffs = PaymentMode.NEW_YEAR.tariffs
         self.warning = self.warning_text = None
+        self.tariff_color = self.tariff_text = None
         self.date_format = None
 
     def set_rows(self, rows, statuses=None, reviews=None):
@@ -43,6 +45,10 @@ class PaymentsTable(QAbstractTableModel):
         tariff_review = row.needs_tariff_review(self.tariffs)
         if role in (Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ForegroundRole):
             if review or tariff_review:
+                if row.is_half_or_multiple(self.tariffs) and (
+                    not review or review == HALF_PAYMENT_REASON or review.startswith(GROUP_PAYMENT_STATUS)
+                ):
+                    return self.tariff_color if role == Qt.ItemDataRole.BackgroundRole else self.tariff_text
                 return self.warning if role == Qt.ItemDataRole.BackgroundRole else self.warning_text
             return None
         status = self.statuses.get(row.order_id, "")

@@ -18,7 +18,7 @@ from appearance import HOLIDAY_PATTERNS, Appearance, ILLUSTRATED_THEMES, SCHEMES
 from crm_browser import Card, CrmSnapshot, DebtUpdate, Note
 from qt_preview import PaymentsTable, Preview
 from payment_mode import PaymentMode, load_tariffs
-from excel_report import AMBER, create_workbook
+from excel_report import TARIFF_BLUE, create_workbook
 import test_payments
 import updater
 from reconciliation import load_mappings, load_school_aliases, scoped_keys
@@ -548,6 +548,9 @@ class QtMigrationTests(unittest.TestCase):
             color = window.payments.index(index, 0).data(Qt.ItemDataRole.BackgroundRole)
             status = window.payments.index(index, 3).data()
             self.assertEqual(color is not None, row.order_id == "half")
+            if row.order_id == "half":
+                self.assertEqual(color, window.payments.tariff_color)
+                self.assertNotEqual(color, window.payments.warning)
             self.assertTrue(status.endswith("Половина" if row.order_id == "half" else "Зачтено"))
         window.copy_debt.click()
         self.assertEqual(self.app.clipboard().text(), "Долг:\n1. Петров Пётр")
@@ -833,17 +836,17 @@ class QtMigrationTests(unittest.TestCase):
         expected = {"new-full": False, "new-half": True, "new-one-and-half": True, "new-many": True}
         for index, row in enumerate(window.payments.rows):
             color = window.payments.index(index, 0).data(Qt.ItemDataRole.BackgroundRole)
-            self.assertEqual(color is not None, expected[row.order_id])
+            self.assertEqual(color, window.payments.tariff_color if expected[row.order_id] else None)
         book = create_workbook(window.report)
         try:
             self.assertIn("1700 ₽", book.active["A3"].value)
             sheet = book.worksheets[1]
             colors = {value.value: value.fill.fgColor.rgb for row in sheet.iter_rows(min_col=2, max_col=2)
                       for value in row if isinstance(value.value, int)}
-            self.assertEqual(colors[850], f"00{AMBER}")
-            self.assertEqual(colors[2550], f"00{AMBER}")
-            self.assertEqual(colors[3400], f"00{AMBER}")
-            self.assertNotEqual(colors[1700], f"00{AMBER}")
+            self.assertEqual(colors[850], f"00{TARIFF_BLUE}")
+            self.assertEqual(colors[2550], f"00{TARIFF_BLUE}")
+            self.assertEqual(colors[3400], f"00{TARIFF_BLUE}")
+            self.assertNotEqual(colors[1700], f"00{TARIFF_BLUE}")
         finally:
             book.close()
         window.switch_mode(PaymentMode.VIGNETTES)

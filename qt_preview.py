@@ -537,6 +537,9 @@ class Preview(QMainWindow, QtEditing, WorkspaceUI, PaymentController, CrmControl
         QApplication.setPalette(colors)
         self.payments.warning = QColor(palette.warning)
         self.payments.warning_text = QColor(palette.warning_text)
+        dark_surface = QColor(palette.surface).lightness() < 128
+        self.payments.tariff_color = QColor("#244666" if dark_surface else "#D9ECFF")
+        self.payments.tariff_text = QColor("#DCEEFF" if dark_surface else "#173D65")
         self.payment_table.viewport().update()
         self.title.setText("Оплаты по школам")
         self.theme_picker.setCurrentIndex(self.theme_picker.findData(self.appearance.scheme))

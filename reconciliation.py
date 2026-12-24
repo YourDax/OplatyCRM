@@ -33,6 +33,8 @@ EMPTY_DEBT = {"нет", "нет долга", "нет долгов", "долго�
 CONFIRMED_MATCHES = {"Совпали имя и фамилия", "Однозначная фамилия в списке", "Подтверждено менеджером"}
 RETAINED_ROWS = "Не распознано полностью, сохранено строк"
 NO_ORDER_LIST = "В сделке не найден список на заказ"
+HALF_PAYMENT_REASON = "Оплачена половина тарифа"
+GROUP_PAYMENT_STATUS = "Групповой заказ — проверить"
 SCHOOL_NAMES_KEY = "_school_names"
 
 
@@ -390,7 +392,7 @@ def match_payment(payment: Payment, candidates: tuple[Deal, ...]) -> Reconciliat
     detail = match.reason
     if payment.quantity and payment.quantity > 1:
         detail = f"Групповой заказ: {payment.quantity} поз. {detail}".strip()
-        status = "Групповой заказ — проверить"
+        status = GROUP_PAYMENT_STATUS
     return ReconciliationRow(payment, deal, match.person, status, detail)
 
 
@@ -434,7 +436,7 @@ def class_reconciliation(rows: tuple[ReconciliationRow, ...], deal: Deal | None 
         if len(matches) == 1 and sum(normalize(person) == name for person in deal.people) == 1:
             credited_keys.add(name)
             if matches[0].payment.is_half_tariff(mode, tariffs=tariffs):
-                needs_review(matches[0], "Оплачена половина тарифа")
+                needs_review(matches[0], HALF_PAYMENT_REASON)
         else:
             exceptions.append(f"{matches[0].matched_name} — несколько строк списка или оплат")
             reviews.extend((row.payment.order_id, "Несколько строк списка или оплат для одного участника")

@@ -25,6 +25,7 @@ PALE = "E4F4F1"
 STRIPE = "F0F5FB"
 WHITE = "FFFFFF"
 AMBER = "FFF2D6"
+TARIFF_BLUE = "D9ECFF"
 RUBLES = '#,##0 "₽"'
 
 
@@ -107,7 +108,7 @@ def write_school(sheet: Worksheet, school: SchoolPayments, day: str, mode: Payme
         for payment in group.payments:
             fill = STRIPE if (row - first) % 2 == 0 else WHITE
             if payment.needs_tariff_review(tariffs):
-                fill = AMBER
+                fill = TARIFF_BLUE if payment.is_half_or_multiple(tariffs) else AMBER
             name_cell = write_cell(sheet, row, 1, payment.surname, fill=fill)
             name_cell.comment = Comment(payment.name, "Имя в выгрузке")
             write_cell(sheet, row, 2, payment.amount, fill=fill).number_format = RUBLES
@@ -215,7 +216,7 @@ def write_reconciliation(workbook: Workbook, comparison: Reconciliation, day: st
             if column == 9:
                 fill = PALE if item.status in CONFIRMED_MATCHES else AMBER
             elif column == 4 and payment.needs_tariff_review(tariffs):
-                fill = AMBER
+                fill = TARIFF_BLUE if payment.is_half_or_multiple(tariffs) else AMBER
             cell = write_cell(sheet, row, column, value, fill=fill)
             if column == 4:
                 cell.number_format = RUBLES
